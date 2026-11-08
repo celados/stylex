@@ -1,0 +1,47 @@
+name: Release
+
+# Every push builds and verifies the package; a push to main whose version is not yet on the
+# registry publishes it. Dispatch with dry_run to rehearse.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify without publishing
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: celados-linux
+    timeout-minutes: 20
+    env:
+      NPM_CONFIG_USERCONFIG: ${{ github.workspace }}/.npmrc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: Configure Celados npm registry
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          printf '%s\n' '@celados:registry=https://npm.celados.com' > .npmrc
+          printf '%s\n' "//npm.celados.com/:_authToken=${NODE_AUTH_TOKEN}" >> .npmrc
+      - run: bun scripts/repack.ts
+      - run: bun scripts/verify.ts
+      - name: Publish
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: bun scripts/release.ts ${{ inputs.dry_run && '--dry-run' || '' }}
+      - name: Remove registry configuration
+        if: always()
+        run: rm -f .npmrc

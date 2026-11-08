@@ -1,0 +1,5 @@
+.cache/
+out/
+.scratch/
+node_modules/
+.npmrc
