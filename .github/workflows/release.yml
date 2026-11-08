@@ -28,9 +28,22 @@ jobs:
         with:
           node-version: 'lts/*'
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      # celados-linux shares one tool cache across the pool (celados/berth); a hit skips the
+      # download through the proxy. Same scheme as celados/glaze's setup action.
+      - name: Bun from the runner's tool cache
+        id: bun
+        run: |
+          version=$(node -p "require('./package.json').packageManager.replace(/^bun@/, '')")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          dir="${RUNNER_TOOL_CACHE:-}/bun/$version/x64"
+          if [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -x "$dir/bun" ]; then
+            echo "$dir" >> "$GITHUB_PATH"
+            echo hit=true >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.bun.outputs.hit != 'true'
+        uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: package.json
+          bun-version: ${{ steps.bun.outputs.version }}
       - name: Configure Celados npm registry
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
