@@ -20,6 +20,7 @@ if (existing.exitCode === 0 && existing.text().trim() === pkg.version) {
   process.exit(0)
 }
 
-const args = ['publish', '--access', 'public', '--registry', registry, ...(dryRun ? ['--dry-run'] : [])]
+// -celados.<n> is a prerelease by semver; it is still the version consumers should get.
+const args = ['publish', '--access', 'public', '--tag', 'latest', '--registry', registry, ...(dryRun ? ['--dry-run'] : [])]
 await $`npm ${args}`.cwd(out)
 console.log(`${dryRun ? 'dry run: ' : ''}published ${pkg.name}@${pkg.version}`)
