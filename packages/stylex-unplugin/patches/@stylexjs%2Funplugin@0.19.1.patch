@@ -1,0 +1,116 @@
+diff --git a/lib/core.js b/lib/core.js
+index 23e8c47..365e9d1 100644
+--- a/lib/core.js
++++ b/lib/core.js
+@@ -42,6 +42,9 @@ function processCollectedRulesToCSS(rules, options) {
+     code
+   } = (0, _lightningcss.transform)({
+     targets: (0, _lightningcss.browserslistToTargets)((0, _browserslist.default)()),
++    ...(options.minify ? {
++      minify: true
++    } : {}),
+     ...options.lightningcssOptions,
+     filename: 'stylex.css',
+     code: Buffer.from(collectedCSS)
+@@ -289,6 +292,12 @@ const unpluginFactory = (userOptions = {}, metaOptions) => {
+       } catch {}
+     }
+   }
++  // Minify the collected CSS in production builds. Bundler adapters that know better (Vite:
++  // build.cssMinify) set the decision through __stylexSetMinify; otherwise NODE_ENV decides.
++  let minifyOverride = null;
++  function minifyCss() {
++    return minifyOverride ?? process.env.NODE_ENV === 'production';
++  }
+   function collectCss() {
+     const merged = new Map();
+     if (devPersistToDisk) {
+@@ -308,6 +317,7 @@ const unpluginFactory = (userOptions = {}, metaOptions) => {
+     return processCollectedRulesToCSS(allRules, {
+       useCSSLayers,
+       lightningcssOptions,
++      minify: minifyCss(),
+       enableLTRRTLComments: stylexOptions?.enableLTRRTLComments
+     });
+   }
+@@ -409,6 +419,9 @@ const unpluginFactory = (userOptions = {}, metaOptions) => {
+   plugin.__stylexDevMode = devMode;
+   plugin.__stylexCssInjectionTarget = cssInjectionTarget;
+   plugin.__stylexPackages = stylexPackages;
++  plugin.__stylexSetMinify = value => {
++    minifyOverride = value;
++  };
+   return plugin;
+ };
+ exports.unpluginFactory = unpluginFactory;
+diff --git a/lib/es/core.mjs b/lib/es/core.mjs
+index 5834311..f7a159f 100644
+--- a/lib/es/core.mjs
++++ b/lib/es/core.mjs
+@@ -33,6 +33,9 @@ function processCollectedRulesToCSS(rules, options) {
+     code
+   } = lightningTransform({
+     targets: browserslistToTargets(browserslist()),
++    ...(options.minify ? {
++      minify: true
++    } : {}),
+     ...options.lightningcssOptions,
+     filename: 'stylex.css',
+     code: Buffer.from(collectedCSS)
+@@ -280,6 +283,12 @@ export const unpluginFactory = (userOptions = {}, metaOptions) => {
+       } catch {}
+     }
+   }
++  // Minify the collected CSS in production builds. Bundler adapters that know better (Vite:
++  // build.cssMinify) set the decision through __stylexSetMinify; otherwise NODE_ENV decides.
++  let minifyOverride = null;
++  function minifyCss() {
++    return minifyOverride ?? process.env.NODE_ENV === 'production';
++  }
+   function collectCss() {
+     const merged = new Map();
+     if (devPersistToDisk) {
+@@ -299,6 +308,7 @@ export const unpluginFactory = (userOptions = {}, metaOptions) => {
+     return processCollectedRulesToCSS(allRules, {
+       useCSSLayers,
+       lightningcssOptions,
++      minify: minifyCss(),
+       enableLTRRTLComments: stylexOptions?.enableLTRRTLComments
+     });
+   }
+@@ -400,6 +410,9 @@ export const unpluginFactory = (userOptions = {}, metaOptions) => {
+   plugin.__stylexDevMode = devMode;
+   plugin.__stylexCssInjectionTarget = cssInjectionTarget;
+   plugin.__stylexPackages = stylexPackages;
++  plugin.__stylexSetMinify = value => {
++    minifyOverride = value;
++  };
+   return plugin;
+ };
+ const unpluginInstance = createUnplugin(unpluginFactory);
+diff --git a/lib/es/vite.mjs b/lib/es/vite.mjs
+index 12cea8c..cff0044 100644
+--- a/lib/es/vite.mjs
++++ b/lib/es/vite.mjs
+@@ -36,6 +36,8 @@ function attachViteHooks(plugin) {
+       try {
+         viteOutDir = config.build?.outDir || viteOutDir;
+       } catch {}
++      // The collected CSS is appended after Vite's own CSS minification: follow build.cssMinify.
++      plugin.__stylexSetMinify?.(config.command === 'build' && !!config.build?.cssMinify);
+     },
+     configureServer(server) {
+       viteServer = server;
+diff --git a/lib/vite.js b/lib/vite.js
+index 1c81eb8..a58e05e 100644
+--- a/lib/vite.js
++++ b/lib/vite.js
+@@ -43,6 +43,8 @@ function attachViteHooks(plugin) {
+       try {
+         viteOutDir = config.build?.outDir || viteOutDir;
+       } catch {}
++      // The collected CSS is appended after Vite's own CSS minification: follow build.cssMinify.
++      plugin.__stylexSetMinify?.(config.command === 'build' && !!config.build?.cssMinify);
+     },
+     configureServer(server) {
+       viteServer = server;

@@ -1,8 +1,7 @@
 {
-	"name": "@celados/stylex",
-	"version": "0.19.1-celados.1",
+	"name": "celados-stylex",
 	"private": true,
-	"description": "Build repository for @celados/stylex: upstream @stylexjs/stylex with Celados patches",
+	"description": "Build repository for @celados/stylex and @celados/stylex-unplugin: upstream StyleX packages with Celados patches",
 	"license": "MIT",
 	"type": "module",
 	"repository": {
