@@ -1,0 +1,244 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { type Browser, chromium, type Page } from 'playwright'
+import { build, createBuilder, type InlineConfig, type Rollup } from 'vite'
+
+import type { StylexOptions } from '../../src/vite.ts'
+
+import { type Files, project } from './project.ts'
+
+let browser: Browser
+beforeAll(async () => {
+	browser = await chromium.launch({ channel: 'chromium' })
+})
+afterAll(() => browser.close())
+
+type Asset = Rollup.OutputAsset | Rollup.OutputChunk
+const body = (asset: Asset): string =>
+	asset.type === 'chunk'
+		? asset.code
+		: typeof asset.source === 'string'
+			? asset.source
+			: new TextDecoder().decode(asset.source)
+const sheets = (output: readonly Asset[]) =>
+	output.filter((asset) => asset.fileName.endsWith('.css'))
+
+async function bundle(
+	files: Files,
+	extra: InlineConfig = {},
+	options?: StylexOptions,
+): Promise<readonly Asset[]> {
+	await using app = await project(files)
+	const out = await build({
+		...app.config(options),
+		...extra,
+		build: { write: false, ...extra.build },
+	})
+	const [first] = Array.isArray(out) ? out : [out]
+	if (!first || !('output' in first)) throw new Error('no output')
+	return first.output
+}
+
+/** Serves built files from memory. */
+async function open(output: readonly Asset[]): Promise<Page> {
+	const page = await browser.newPage()
+	await page.route('**/*', (route) => {
+		const name =
+			new URL(route.request().url()).pathname.slice(1) || 'index.html'
+		const asset = output.find((one) => one.fileName === name)
+		const type = name.endsWith('.css')
+			? 'text/css'
+			: name.endsWith('.js')
+				? 'text/javascript'
+				: 'text/html'
+		return asset
+			? route.fulfill({ body: body(asset), contentType: type })
+			: route.fulfill({ status: 404 })
+	})
+	await page.goto('http://app.test/')
+	return page
+}
+
+const SHEET = `import '@stylexjs/stylex/sheet.css'\n`
+const S = `import * as stylex from '@stylexjs/stylex'\n`
+const put = (id: string, args: string) =>
+	`{ const box = document.createElement('div'); box.id = '${id}'; box.className = stylex.props(${args}).class ?? ''; document.body.append(box) }\n`
+const css = (page: Page, id: string, name: string) =>
+	page
+		.locator(`#${id}`)
+		.evaluate(
+			(node, prop) => getComputedStyle(node).getPropertyValue(prop),
+			name,
+		)
+
+describe('a build', () => {
+	const SPLIT: Files = {
+		'main.ts': `${SHEET}${S}const s = stylex.create({ card: { color: 'red' } })\n${put('card', 's.card')}
+			Object.assign(window, { more: () => import('./more.ts') })`,
+		'more.ts': `import './more.css'\n${S}const s = stylex.create({ narrow: { paddingInlineStart: 13 }, wide: { padding: 4 } })\n${put('more', 's.narrow, s.wide')}`,
+		'more.css': '.more{display:grid}',
+	}
+
+	// Astra 2.1: the rules sat in the lazy chunk's CSS because that chunk had the only stylesheet.
+	test('has every rule in the sheet the entry loads', async () => {
+		const page = await open(await bundle(SPLIT))
+		expect(await css(page, 'card', 'color')).toBe('rgb(255, 0, 0)')
+		await page.evaluate('window.more()')
+		expect(await css(page, 'card', 'color')).toBe('rgb(255, 0, 0)')
+		expect(await css(page, 'more', 'padding-left')).toBe('13px')
+		await page.close()
+	})
+
+	// Astra 2.2: layers numbered per file changed their order with the order of loading.
+	test('writes StyleX rules into exactly one file', async () => {
+		const files = sheets(await bundle(SPLIT)).filter((asset) =>
+			body(asset).includes('@layer stylex'),
+		)
+		expect(files).toHaveLength(1)
+	})
+
+	test('works without CSS code splitting', async () => {
+		const page = await open(
+			await bundle(SPLIT, { build: { cssCodeSplit: false } }),
+		)
+		expect(await css(page, 'card', 'color')).toBe('rgb(255, 0, 0)')
+		await page.close()
+	})
+
+	test('names the sheet by its content', async () => {
+		const name = async (color: string) => {
+			const output = await bundle({
+				'main.ts': `${SHEET}${S}const s = stylex.create({ a: { color: '${color}' } })\n${put('a', 's.a')}`,
+			})
+			return sheets(output)[0]?.fileName
+		}
+		const [red, again, blue] = await Promise.all([
+			name('red'),
+			name('red'),
+			name('blue'),
+		])
+		expect(red).toBe(again)
+		expect(red).not.toBe(blue)
+	})
+
+	test('puts the layers around the app’s own', async () => {
+		const [sheet] = sheets(
+			await bundle(
+				SPLIT,
+				{},
+				{ layers: { before: ['reset'], after: ['app'] } },
+			),
+		)
+		expect(sheet && body(sheet)).toMatch(
+			/^@layer reset,\s*stylex\.p0[\s\S]*stylex\.p9,\s*app;\s*$/,
+		)
+	})
+
+	test('keeps `light-dark()`, whose lowering an atomic rule cannot carry', async () => {
+		const output = await bundle({
+			'main.ts': `${SHEET}${S}const s = stylex.create({ a: { color: 'light-dark(red, blue)' } })\n${put('a', 's.a')}`,
+		})
+		expect(sheets(output).map(body).join('')).toContain('light-dark(')
+	})
+})
+
+const failure = (work: Promise<unknown>): Promise<string> =>
+	work.then(
+		() => 'it did not fail',
+		(error: unknown) => String(error),
+	)
+
+describe('a build stops', () => {
+	test('when an entry never loads the sheet', async () => {
+		const text = await failure(
+			bundle({
+				'main.ts': `${S}const s = stylex.create({ a: { color: 'red' } })\n${put('a', 's.a')}`,
+			}),
+		)
+		expect(text).toContain("import '@stylexjs/stylex/sheet.css'")
+	})
+
+	test('when only a lazy chunk loads the sheet', async () => {
+		const text = await failure(
+			bundle({
+				'main.ts': `${S}const s = stylex.create({ a: { color: 'red' } })\n${put('a', 's.a')}\nimport('./more.ts')`,
+				'more.ts': SHEET,
+			}),
+		)
+		expect(text).toContain('without their stylesheet')
+	})
+
+	test('and points at the style it refuses', async () => {
+		const text = await failure(
+			bundle({
+				'main.ts': `${SHEET}${S}const s = stylex.create({ a: { colour: 'red' } })\n${put('a', 's.a')}`,
+			}),
+		)
+		expect(text).toContain('colour')
+		expect(text).toContain('main.ts')
+	})
+})
+
+describe('a server build', () => {
+	const CARD = `${S}export const s = stylex.create({ card: { color: 'red', width: 80 } })\nexport const card = stylex.props(s.card)`
+	const both = async (files: Files) => {
+		await using app = await project(files)
+		const builder = await createBuilder({
+			...app.config(),
+			builder: {},
+			environments: {
+				client: {
+					build: {
+						write: false,
+						rollupOptions: { input: `${app.root}/client.ts` },
+					},
+				},
+				ssr: {
+					build: {
+						write: false,
+						ssr: true,
+						rollupOptions: { input: `${app.root}/server.ts` },
+					},
+				},
+			},
+		})
+		const run = async (name: string) => {
+			const environment = builder.environments[name]
+			if (!environment) throw new Error(name)
+			const out = await builder.build(environment)
+			const [first] = Array.isArray(out) ? out : [out]
+			if (!first || !('output' in first)) throw new Error('no output')
+			return first.output
+		}
+		return { client: await run('client'), ssr: await run('ssr') }
+	}
+
+	// Astra 2.3: the same class names on both sides, bound to different rules.
+	test('names every rule as the client does, and the same rule by it', async () => {
+		const { client, ssr } = await both({
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport const html = '<div class="' + card.class + '"></div>'`,
+		})
+		const code = (output: readonly Asset[]) =>
+			output
+				.flatMap((asset) => (asset.type === 'chunk' ? [asset.code] : []))
+				.join('')
+		const classes = (text: string) => /class:\s*["'`]([^"'`]+)/.exec(text)?.[1]
+		expect(classes(code(ssr))).toBeDefined()
+		expect(classes(code(ssr))).toBe(classes(code(client)))
+		const sheet = sheets(client).map(body).join('')
+		for (const name of classes(code(ssr))?.split(' ') ?? [])
+			expect(sheet).toContain(`.${name}{`)
+	})
+
+	test('stops when the client never saw the styles it renders', async () => {
+		const text = await failure(
+			both({
+				'card.ts': CARD,
+				'client.ts': `${SHEET}console.log('no card here')`,
+				'server.ts': `import { card } from './card.ts'\nexport { card }`,
+			}),
+		)
+		expect(text).toContain('Only the server renders these modules')
+	})
+})

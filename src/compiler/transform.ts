@@ -1,0 +1,456 @@
+import type { Node } from 'oxc-parser'
+
+import MagicString, { type SourceMap } from 'magic-string'
+
+import type { Rule } from './rule.ts'
+
+import { merge } from '../merge.ts'
+import { locate, StylexError } from './error.ts'
+import {
+	type DynamicStyle,
+	type Evaluated,
+	Evaluator,
+	isPlain,
+	Marker,
+	type Program,
+	Styles,
+	Theme,
+	Unresolved,
+} from './evaluate.ts'
+import { Typed, VarGroup } from './globals.ts'
+import {
+	apiName,
+	eachChild,
+	type Module,
+	patternNames,
+	unwrap,
+} from './module.ts'
+import { Fallbacks, type Style } from './style.ts'
+import { NAMES_PROPERTIES, numberUnit } from './value.ts'
+
+export type Transformed = {
+	code: string
+	map: SourceMap
+	/** Everything the module's styles need, its own rules and those of what it refers to. */
+	rules: Rule[]
+	/** Files whose content went into the result, besides the module itself. */
+	files: string[]
+}
+
+type Call = Extract<Node, { type: 'CallExpression' }>
+type Names = ReadonlySet<string>
+type Site = {
+	call: Call
+	api: string
+	/** The top-level constant it initialises. */
+	name: string | undefined
+	/** Local names that hide the module's own, per function or block around the call. */
+	hidden: Names
+	spread: Extract<Node, { type: 'JSXSpreadAttribute' }> | undefined
+	element: Extract<Node, { type: 'JSXOpeningElement' }> | undefined
+}
+
+const RUNTIME = new Set(['props'])
+// Read inside another call; on its own it is only an argument that call has not seen.
+const ARGUMENT = /^(?:when\.|types\.|firstThatWorks$)/
+const HELPER = '__stylexDynamic'
+/** The unit slot of a value that names properties; the runtime writes them as CSS does. */
+const PROPERTY_NAMES = '-'
+
+export function transformModule(
+	program: Program,
+	module: Module,
+): Transformed | null {
+	if (module.namespaces.size === 0 && module.named.size === 0) return null
+	const evaluator = new Evaluator(program)
+	const code = new MagicString(module.code)
+	const rules = new Map<string, Rule>()
+	const files = new Set<string>()
+	const take = (found: Evaluated): unknown => {
+		for (const [key, rule] of found.rules) rules.set(key, rule)
+		for (const file of found.files) files.add(file)
+		return found.value
+	}
+	let helper = false
+	for (const site of sites(module)) {
+		const { api, call, name } = site
+		if (RUNTIME.has(api)) {
+			const found = fold(evaluator, module, site)
+			if (!found) continue
+			take(found)
+			write(code, site, String(found.value))
+			continue
+		}
+		locate(module.file, call, () => {
+			// In a helper that definitions call when compiling. Run in the browser, it throws.
+			if (site.hidden.size > 0 && ARGUMENT.test(api)) return
+			if (site.hidden.size > 0 && api !== 'defaultMarker')
+				throw new StylexError(
+					`stylex.${api}() must be at the top level of the module: styles are fixed when compiling.`,
+				)
+			const value = take(
+				name
+					? evaluator.binding(module, name)
+					: evaluator.collect(module, () =>
+							evaluator.expression(call, { module, locals: undefined }),
+						),
+			)
+			if (value instanceof Styles)
+				helper ||= [...value.entries.values()].some((entry) => 'fn' in entry)
+			code.overwrite(call.start, call.end, literal(module, value))
+		})
+	}
+	// On the first line, so nothing below it moves.
+	if (helper) code.prepend(`import { ${HELPER} } from "@stylexjs/stylex";`)
+	files.delete(module.file)
+	return {
+		code: code.toString(),
+		map: code.generateMap({
+			hires: 'boundary',
+			source: module.file,
+			includeContent: true,
+		}),
+		rules: [...rules.values()],
+		files: [...files],
+	}
+}
+
+function write(code: MagicString, site: Site, className: string): void {
+	const { call, element, spread } = site
+	const alone = element?.attributes.every(
+		(a) =>
+			a.type === 'JSXSpreadAttribute' ||
+			a.name.type !== 'JSXIdentifier' ||
+			!['class', 'className', 'classList'].includes(a.name.name),
+	)
+	// A plain attribute goes into the element's template; a spread is applied at run time.
+	if (spread && alone && className)
+		code.overwrite(spread.start, spread.end, `class="${className}"`)
+	else
+		code.overwrite(
+			call.start,
+			call.end,
+			className ? `({ class: "${className}" })` : '({})',
+		)
+}
+
+const sitesOf = new WeakMap<Module, readonly Site[]>()
+
+/** Every StyleX call outside another one, in source order. */
+function sites(module: Module): readonly Site[] {
+	let found = sitesOf.get(module)
+	if (!found) sitesOf.set(module, (found = findSites(module)))
+	return found
+}
+
+function findSites(module: Module): Site[] {
+	// Finding what `var` hoists takes a walk of every function; hardly any module has one.
+	const hoists = /\bvar\s+[\w$[{]/.test(module.code)
+	const names = [
+		...[...module.namespaces].map((n) => `${escape(n)}\\s*\\.`),
+		...[...module.named.keys()].map((n) => `${escape(n)}\\b`),
+	]
+	const positions = [
+		...module.code.matchAll(
+			new RegExp(`(?<![\\w$])(?:${names.join('|')})`, 'g'),
+		),
+	].map((m) => m.index)
+	// Subtrees without an occurrence are skipped, which is most of a program.
+	const relevant = (node: Node): boolean => {
+		let low = 0
+		let high = positions.length
+		while (low < high) {
+			const middle = (low + high) >> 1
+			if ((positions[middle] ?? 0) < node.start) low = middle + 1
+			else high = middle
+		}
+		return low < positions.length && (positions[low] ?? 0) < node.end
+	}
+	const top = new Map<Node, string>()
+	for (const [name, binding] of module.bindings)
+		if (binding.kind === 'value') top.set(unwrap(binding.init), name)
+
+	const out: Site[] = []
+	type Around = Pick<Site, 'hidden' | 'spread' | 'element'>
+	const visit = (node: Node, around: Around): void => {
+		if (!relevant(node) || node.type === 'ImportDeclaration') return
+		let inner: Around = around
+		if (node.type === 'CallExpression') {
+			const api = apiName(module, node.callee)
+			const root = rootName(node.callee)
+			if (api && !(root && around.hidden.has(root))) {
+				const name = around.hidden.size === 0 ? top.get(node) : undefined
+				out.push({ call: node, api, name, ...around })
+				if (!RUNTIME.has(api)) return
+			}
+			inner = { ...around, spread: undefined }
+		} else if (node.type === 'JSXOpeningElement')
+			inner = { ...around, element: node }
+		else if (node.type === 'JSXSpreadAttribute')
+			inner = {
+				...around,
+				spread:
+					unwrap(node.argument).type === 'CallExpression' ? node : undefined,
+			}
+		else {
+			const own = scopeNames(node, hoists)
+			if (own.length > 0 || isFunction(node))
+				inner = {
+					hidden: new Set([
+						...around.hidden,
+						...own,
+						...(isFunction(node) ? [INSIDE] : []),
+					]),
+					spread: undefined,
+					element: undefined,
+				}
+		}
+		eachChild(node, (child) => visit(child, inner))
+	}
+	for (const statement of module.program.body)
+		visit(statement, {
+			hidden: new Set(),
+			spread: undefined,
+			element: undefined,
+		})
+	return out
+}
+
+/** Marks code inside a function, which no declared name can equal. */
+const INSIDE = '=>'
+
+const escape = (name: string): string => name.replace(/\$/g, '\\$')
+
+const isFunction = (node: Node): boolean =>
+	node.type === 'ArrowFunctionExpression' ||
+	node.type === 'FunctionExpression' ||
+	node.type === 'FunctionDeclaration'
+
+function rootName(node: Node): string | undefined {
+	const inner = unwrap(node)
+	if (inner.type === 'MemberExpression') return rootName(inner.object)
+	return inner.type === 'Identifier' ? inner.name : undefined
+}
+
+/** Names a node declares for what it contains. */
+function scopeNames(node: Node, hoists: boolean): string[] {
+	switch (node.type) {
+		case 'ArrowFunctionExpression':
+		case 'FunctionExpression':
+		case 'FunctionDeclaration':
+			return [
+				...node.params.flatMap((p) => [...patternNames(p)]),
+				...(node.type !== 'ArrowFunctionExpression' && node.id
+					? [node.id.name]
+					: []),
+				...(node.body ? hoisted(node.body, hoists) : []),
+			]
+		case 'BlockStatement':
+		case 'StaticBlock':
+			return node.body.flatMap(declared)
+		case 'SwitchStatement':
+			return node.cases.flatMap((c) => c.consequent.flatMap(declared))
+		case 'ForStatement':
+			return node.init ? declared(node.init) : []
+		case 'ForInStatement':
+		case 'ForOfStatement':
+			return declared(node.left)
+		case 'CatchClause':
+			return [...patternNames(node.param)]
+		case 'ClassExpression':
+			return node.id ? [node.id.name] : []
+		default:
+			return []
+	}
+}
+
+function declared(node: Node): string[] {
+	if (node.type === 'VariableDeclaration')
+		return node.declarations.flatMap((d) => [...patternNames(d.id)])
+	if (
+		(node.type === 'FunctionDeclaration' || node.type === 'ClassDeclaration') &&
+		node.id
+	)
+		return [node.id.name]
+	return []
+}
+
+/** What a function body declares, with `var` from any block inside it. */
+function hoisted(body: Node, vars: boolean): string[] {
+	const out: string[] = []
+	const visit = (node: Node): void => {
+		if (node.type === 'VariableDeclaration' && node.kind === 'var')
+			out.push(...declared(node))
+		if (isFunction(node)) return
+		eachChild(node, visit)
+	}
+	if (body.type === 'BlockStatement') out.push(...body.body.flatMap(declared))
+	else return out
+	if (vars) visit(body)
+	return out
+}
+
+/**
+ * The class a `stylex.props()` call always gives, when every argument is a style fixed at build
+ * time. Any other call stays as written and merges at run time.
+ */
+function fold(
+	evaluator: Evaluator,
+	module: Module,
+	site: Site,
+): Evaluated | undefined {
+	const styles = site.call.arguments.map((argument) => {
+		const node = unwrap(argument)
+		return node.type === 'MemberExpression' || node.type === 'Identifier'
+			? node
+			: undefined
+	})
+	const present = styles.filter((node) => node !== undefined)
+	if (present.length !== styles.length) return undefined
+	for (const node of present) {
+		const root = rootName(node)
+		if (!root || site.hidden.has(root) || !module.bindings.has(root))
+			return undefined
+		if (!isFixed(module, node)) return undefined
+	}
+	let dynamic = false
+	const found = attempt(() =>
+		evaluator.collect(module, () => {
+			const values: Record<string, string | null | true>[] = []
+			for (const node of present) {
+				const value = evaluator.expression(node, { module, locals: undefined })
+				if (value instanceof Marker)
+					values.push({ $$css: true, [value.className]: value.className })
+				else if (value instanceof Theme)
+					values.push({
+						$$css: true,
+						[value.group]: `${value.className} ${value.group}`,
+					})
+				else if (value instanceof Map) {
+					const style: Record<string, string | null | true> = { $$css: true }
+					for (const [key, atoms] of value) {
+						if (typeof key !== 'string' || !Array.isArray(atoms)) dynamic = true
+						else style[key] = atoms.map(className).join(' ') || null
+					}
+					values.push(style)
+				} else dynamic = true
+			}
+			return merge(values).class ?? ''
+		}),
+	)
+	return dynamic ? undefined : found
+}
+
+/** `styles.root`, not `styles[size]`: a computed key may be known, but reads as a run-time choice. */
+function isFixed(module: Module, node: Node): boolean {
+	const inner = unwrap(node)
+	if (inner.type === 'Identifier') return true
+	return (
+		inner.type === 'MemberExpression' &&
+		(!inner.computed || unwrap(inner.property).type === 'Literal') &&
+		isFixed(module, inner.object)
+	)
+}
+
+/** A style that cannot be read here is left to the runtime, which merges it the same way. */
+function attempt<T>(run: () => T): T | undefined {
+	try {
+		return run()
+	} catch (error) {
+		if (error instanceof Unresolved) throw error
+		if (error instanceof StylexError) return undefined
+		throw error
+	}
+}
+
+function className(atom: unknown): string {
+	return isPlain(atom) && typeof atom['className'] === 'string'
+		? atom['className']
+		: ''
+}
+
+function literal(module: Module, value: unknown): string {
+	if (value instanceof Marker)
+		return object([[value.className, JSON.stringify(value.className)], FLAG])
+	if (value instanceof Theme)
+		return object([
+			[value.group, JSON.stringify(`${value.className} ${value.group}`)],
+			FLAG,
+		])
+	if (value instanceof VarGroup)
+		return object([
+			...[...value.vars].map(
+				([key, name]) => [key, JSON.stringify(`var(${name})`)] as const,
+			),
+			['__varGroupHash__', JSON.stringify(value.className)],
+		])
+	if (value instanceof Styles)
+		return object(
+			[...value.entries].map(([key, entry]) => [
+				key,
+				'fn' in entry ? dynamicFunction(module, entry) : styleObject(entry),
+			]),
+		)
+	if (typeof value === 'string' || typeof value === 'number')
+		return JSON.stringify(value)
+	if (value instanceof Fallbacks || value instanceof Typed) return 'undefined'
+	if (isPlain(value)) return `(${JSON.stringify(value)})`
+	throw new StylexError('This definition has no run-time value.')
+}
+
+const FLAG = ['$$css', 'true'] as const
+
+function object(entries: readonly (readonly [string, string])[]): string {
+	return `({ ${entries.map(([key, text]) => `${JSON.stringify(key)}: ${text}`).join(', ')} })`
+}
+
+function styleObject(style: Style): string {
+	return object([
+		...[...style].map(([key, atoms]) => {
+			const classes = atoms.filter((a) => !a.dynamic).map((a) => a.className)
+			return [
+				key,
+				classes.length ? JSON.stringify(classes.join(' ')) : 'null',
+			] as const
+		}),
+		FLAG,
+	])
+}
+
+/**
+ * `(w) => ({ width: w })` keeps its parameters and each expression, in the authored order and
+ * once each; the helper pairs their values with the classes that read them.
+ */
+function dynamicFunction(module: Module, entry: DynamicStyle): string {
+	const { expressions, fn, style } = entry
+	if (fn.type !== 'ArrowFunctionExpression')
+		throw new StylexError('Not a dynamic style.')
+	const slots: string[] = []
+	for (const [key, atoms] of style)
+		for (const { className: name, dynamic } of atoms)
+			if (dynamic)
+				slots.push(
+					JSON.stringify([
+						key,
+						name,
+						dynamic.variable,
+						dynamic.index,
+						numberUnitOrNone(dynamic.key),
+					]),
+				)
+	const params = module.code.slice(fn.start, fn.body.start)
+	const values = expressions.map(
+		(node) => `(${module.code.slice(node.start, node.end)})`,
+	)
+	return `${params}${HELPER}(${styleObject(style)}, [${slots.join(', ')}], [${values.join(', ')}])`
+}
+
+function numberUnitOrNone(key: string): string {
+	if (NAMES_PROPERTIES.has(key)) return PROPERTY_NAMES
+	try {
+		return numberUnit(key)
+	} catch {
+		// The property takes no number; the caller's types say so, and a string still works.
+		return ''
+	}
+}

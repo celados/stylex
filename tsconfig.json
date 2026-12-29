@@ -1,0 +1,9 @@
+{
+	"extends": "@celados/harness/tsconfig/dom.json",
+	"compilerOptions": {
+		"types": ["node", "bun"],
+		"allowImportingTsExtensions": true,
+		"noEmit": true
+	},
+	"include": ["src", "scripts", "test", "*.ts"]
+}

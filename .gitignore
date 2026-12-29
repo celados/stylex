@@ -1,5 +1,7 @@
 .cache/
 out/
+dist/
 .scratch/
+.agents/worktrees/
 node_modules/
 .npmrc

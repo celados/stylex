@@ -1,16 +1,11 @@
 name: Release
 
-# Every push builds and verifies the package; a push to main whose version is not yet on the
-# registry publishes it. Dispatch with dry_run to rehearse.
+# Checks every change; a push to main whose version is not yet on the registry publishes it.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: Build and verify without publishing
-        type: boolean
-        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -45,8 +40,15 @@ jobs:
         with:
           bun-version: ${{ steps.bun.outputs.version }}
       - uses: celados/.github/actions/setup-celados-npm@setup-celados-npm-v1
-      - run: bun scripts/repack.ts
-      - run: bun scripts/verify.ts
+      - run: bun install --frozen-lockfile
+      # One browser per Playwright version for the whole pool, in the runners' shared tool cache.
+      - name: Chromium
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TOOL_CACHE/ms-playwright" PLAYWRIGHT_SKIP_BROWSER_GC=1 \
+            bunx playwright install --no-shell chromium
+      - run: bun run check
+      - run: bun run build
       - name: Publish
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: bun scripts/release.ts ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: bun scripts/release.ts

@@ -1,0 +1,12 @@
+{
+	"$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json",
+	"entry": ["scripts/*.ts"],
+	// Fallow 4 defaults these dead-code rules to warn; keep them failing the gate.
+	"rules": {
+		"unused-file": "error",
+		"unresolved-import": "error",
+		"duplicate-export": "error",
+		"unused-enum-member": "error",
+		"unused-class-member": "error",
+	},
+}

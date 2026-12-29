@@ -1,21 +1,68 @@
 {
-	"name": "celados-stylex",
-	"private": true,
-	"description": "Build repository for @celados/stylex and @celados/stylex-unplugin: upstream StyleX packages with Celados patches",
+	"name": "@celados/stylex",
+	"version": "1.0.0-alpha.0",
+	"description": "StyleX for Vite: a compiler that evaluates styles at build time into one ordered stylesheet, and the runtime that merges them.",
 	"license": "MIT",
-	"type": "module",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/celados/stylex.git"
+	},
+	"files": [
+		"dist",
+		"sheet.css",
+		"docs/language.md",
+		"THIRD-PARTY.md"
+	],
+	"type": "module",
+	"sideEffects": [
+		"./sheet.css"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/stylex.d.mts",
+			"default": "./dist/stylex.mjs"
+		},
+		"./vite": {
+			"types": "./dist/vite.d.mts",
+			"default": "./dist/vite.mjs"
+		},
+		"./compiler": {
+			"types": "./dist/compiler.d.mts",
+			"default": "./dist/compiler.mjs"
+		},
+		"./sheet.css": "./sheet.css",
+		"./package.json": "./package.json"
 	},
 	"publishConfig": {
 		"access": "public",
 		"registry": "https://npm.celados.com"
 	},
 	"scripts": {
-		"repack": "bun scripts/repack.ts",
-		"verify": "bun scripts/verify.ts",
-		"release": "bun scripts/release.ts"
+		"build": "vp pack",
+		"check": "vp check && harness typecheck && fallow --only-analyses dead-code,architecture && bun test --max-concurrency 3",
+		"prepare": "vp config"
 	},
-	"packageManager": "bun@1.4.2"
+	"dependencies": {
+		"magic-string": "^1.5.4",
+		"oxc-parser": "^0.165.1"
+	},
+	"devDependencies": {
+		"@celados/harness": "^0.4.0",
+		"@types/bun": "^1.5.0",
+		"@types/node": "^26.6.12",
+		"fallow": "^4.1.0",
+		"playwright": "^1.66.1",
+		"tsrs": "^7.1.0",
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
+		"vite-plus": "^1.12.0"
+	},
+	"peerDependencies": {
+		"vite": ">=8"
+	},
+	"peerDependenciesMeta": {
+		"vite": {
+			"optional": true
+		}
+	},
+	"packageManager": "bun@1.4.5"
 }

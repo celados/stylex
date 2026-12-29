@@ -1,27 +1,19 @@
-// Publishes each out/<package> to the Celados registry unless that version is already there.
-// A published version is immutable: changing patches requires a new -celados.<n>.
-//
-//   bun scripts/repack.ts && bun scripts/verify.ts && bun scripts/release.ts [package...] [--dry-run]
-
+// Publishes dist/ unless this version is already on the registry: a published version never
+// changes. A prerelease goes to `next`, so nobody who asks for the latest gets it.
 import { $ } from 'bun'
-import { packages, root } from './packages.ts'
 
-const registry: string = (await Bun.file(`${root}/package.json`).json()).publishConfig.registry
-const dryRun = process.argv.includes('--dry-run')
+import manifest from '../package.json'
 
-for (const { out } of await packages()) {
-  const pkg = await Bun.file(`${out}/package.json`).json()
-  const existing = await $`npm view ${`${pkg.name}@${pkg.version}`} version --registry ${registry}`
-    .cwd(out)
-    .nothrow()
-    .quiet()
-  if (existing.exitCode === 0 && existing.text().trim() === pkg.version) {
-    console.log(`${pkg.name}@${pkg.version} is already published; bump the version to release changes`)
-    continue
-  }
-
-  // -celados.<n> is a prerelease by semver; it is still the version consumers should get.
-  const args = ['publish', '--access', 'public', '--tag', 'latest', '--registry', registry, ...(dryRun ? ['--dry-run'] : [])]
-  await $`npm ${args}`.cwd(out)
-  console.log(`${dryRun ? 'dry run: ' : ''}published ${pkg.name}@${pkg.version}`)
+const { name, publishConfig, version } = manifest
+const { registry } = publishConfig
+const id = `${name}@${version}`
+const found = await $`npm view ${id} version --registry ${registry}`
+	.nothrow()
+	.quiet()
+if (found.exitCode === 0 && found.text().trim() === version)
+	console.log(`${id} is already published.`)
+else {
+	const tag = version.includes('-') ? 'next' : 'latest'
+	await $`npm publish --access public --tag ${tag} --registry ${registry}`
+	console.log(`Published ${id} as ${tag}.`)
 }
