@@ -280,6 +280,8 @@ test('after every edit the page shows what a fresh start would', async () => {
 				await app.remove(name)
 			}
 			Object.assign(files, step.write)
+			// On Linux the watcher drops a second change of a file within 50 ms.
+			await Bun.sleep(100)
 			await app.write(step.write ?? {})
 			if (step.name === 'a style that does not compile') {
 				await page.locator('vite-error-overlay').waitFor({ state: 'attached' })
