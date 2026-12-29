@@ -339,6 +339,57 @@ test('after every edit the page shows what a fresh start would', async () => {
 	}
 }, 100_000)
 
+test('an element with two results that set one property is reported', async () => {
+	await using app = await project({
+		'main.ts': `import '@stylexjs/stylex/sheet.css'
+${S}const s = stylex.create({
+	red: { color: { default: 'red', ':hover': 'blue' }, paddingTop: 1 },
+	green: { color: 'green' },
+	wide: { width: 5 },
+	size: (width) => ({ width }),
+})
+const show = (id, ...results) => {
+	const box = document.createElement('div')
+	box.dataset.slot = id
+	box.className = results.map((result) => result.class).join(' ')
+	document.body.append(box)
+}
+const on = (style) => stylex.props(style)
+show('merged', stylex.props(s.red, s.green, s.wide))
+show('apart', on(s.red), on(s.wide))
+show('same', on(s.red), on(s.red))
+show('static', on(s.red), on(s.green))
+setTimeout(() => show('dynamic', on(s.wide), on(s.size(9))), 300)
+`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const errors: string[] = []
+	page.on('console', (message) => {
+		if (message.type() === 'error') errors.push(message.text())
+	})
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('[data-slot=dynamic]').waitFor({ state: 'attached' })
+		await Bun.sleep(300)
+		expect(
+			errors.map((text) =>
+				/<div data-slot="(\w+)">.*set (`\w+`)\./.exec(text)?.slice(1),
+			),
+		).toEqual([
+			['static', '`color`'],
+			['dynamic', '`width`'],
+		])
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 30_000)
+
 // Invalidating the sheet used to reach the modules that import it, and from there, round the
 // cycle, whatever was being compiled: the first page never loaded.
 test('a module that imports the entry back is neither lost nor left behind', async () => {
