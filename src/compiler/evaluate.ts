@@ -125,6 +125,9 @@ type Scope = {
 /** A local that is declared further down: reading it now throws in JavaScript. */
 const NOT_YET = Symbol('not yet')
 
+const ONLY_CONSTANTS =
+	'A function used in styles may only declare constants and return.'
+
 const refuse = (message: string): never => {
 	throw new StylexError(message)
 }
@@ -638,6 +641,13 @@ export class Evaluator {
 		if (fn.body.type !== 'BlockStatement')
 			return this.expression(fn.body, scope)
 		const { body } = fn.body
+		// All of it first: what stands after the return can still declare a name the rest reads.
+		for (const [i, { type }] of body.entries())
+			if (
+				type !== 'VariableDeclaration' &&
+				(type !== 'ReturnStatement' || i !== body.length - 1)
+			)
+				return refuse(ONLY_CONSTANTS)
 		// A scope of its own: a function in a default does not see the body's names.
 		const own = new Map(locals)
 		const inner: Scope = { ...scope, locals: own }
@@ -654,9 +664,7 @@ export class Evaluator {
 				statement.type !== 'VariableDeclaration' ||
 				statement.kind !== 'const'
 			)
-				return refuse(
-					'A function used in styles may only declare constants and return.',
-				)
+				return refuse(ONLY_CONSTANTS)
 			for (const d of statement.declarations) {
 				if (d.id.type !== 'Identifier' || !d.init)
 					return refuse('Destructuring cannot be evaluated.')

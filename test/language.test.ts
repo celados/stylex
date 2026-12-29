@@ -105,6 +105,11 @@ describe('refuses', () => {
 			'keeps `p`',
 		],
 		[
+			'a function that goes on after its return',
+			`const read = () => 'red'\nconst f = () => { return read()\nfunction read() { return 'blue' } }\n${style('color: f()')}`,
+			'may only declare constants and return',
+		],
+		[
 			'a function whose parameter another one changes',
 			`const make = (c) => ({ get: () => c, set: (v) => { c = v } })\nconst f = make('red')\n${style('color: f.get()')}`,
 			'keeps `c`',
@@ -718,6 +723,13 @@ describe('a registered variable', () => {
 		[angle, 'max(1s, 2s)'],
 		[color, 'red blue'],
 		[color, 'var(--x, 3px)'],
+		[color, 'redd'],
+		[color, 'linear-gradient(red, blue)'],
+		[angle, 'calc(1turn / 90deg)'],
+		[angle, 'calc(90deg + 15)'],
+		['number(1)', 'calc(100% - 20%)'],
+		['number(1)', 'calc(var(--n, 2px) * 3)'],
+		[length, 'clamp(2px, var(--min, 10%), 20px)'],
 	] as const)
 		test(`(${type}) cannot be \`${value}\``, async () => {
 			expect(await set(type, value)).toContain('is not a')
@@ -737,9 +749,11 @@ describe('a registered variable', () => {
 		['integer(1)', 'calc(1 + 3)'],
 		[time, 'calc(var(--n) * 100ms)'],
 		[angle, 'atan2(1px, 2px)'],
+		[angle, 'calc(1turn / 4)'],
+		[angle, 'calc(360deg * (100vw / 1440px))'],
 		[color, 'color-mix(in oklab, red 20%, blue)'],
 		[color, 'light-dark(red, var(--x, #fff))'],
-		[`image('none')`, 'linear-gradient(red 10%, blue)'],
+		[`image('url(a.png)')`, 'linear-gradient(red 10%, blue)'],
 		[`transformList('none')`, 'scale(1) rotate(3deg)'],
 	] as const)
 		test(`(${type}) can be \`${value}\``, async () => {

@@ -1,7 +1,9 @@
 import type { Type } from './globals.ts'
 import type { VariableValue } from './rule.ts'
 
+import { isColorName } from './color-names.ts'
 import { StylexError } from './error.ts'
+import { ANY, kindOf } from './kind.ts'
 import { kebab, property } from './properties.ts'
 
 export type Token = {
@@ -255,28 +257,27 @@ export const valuesOf = (name: string, css: string): VariableValue[] =>
 		: []
 
 const NUMBER = /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?(%|[a-z]*)$/i
-/** Each number in the arguments of a function, but not a digit of a name. */
-const NUMBERS =
-	/(?<![\w.#-]|[^\0-\x7f])[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?(%|[a-z]*)/gi
 const KEYWORD = /^(?:inherit|initial|revert(?:-layer|-rule)?|unset)$/i
-/** They have the type of their arguments. */
-const MATH = /^(?:abs|calc|clamp|hypot|max|min|mod|rem|round)\(/i
-/** Their result has another type than their arguments, or one that is known later. */
-const OTHER =
-	/(?<![\w-])(?!(?:abs|calc|clamp|hypot|max|min|mod|rem|round|var)\()-?[a-z][\w-]*\(/i
-
-const LENGTH =
-	/^(?:r?(?:cap|ch|em|ex|ic|lh)|[dls]?v(?:b|h|i|max|min|w)|cq(?:b|h|i|max|min|w)|cm|in|mm|pc|pt|px|q)$/
-/** The units a number of the type may have. */
-const UNITS: Record<string, RegExp> = {
-	'<angle>': /^(?:deg|grad|rad|turn)$/,
-	'<integer>': /^$/,
-	'<length>': LENGTH,
-	'<length-percentage>': new RegExp(`${LENGTH.source}|^%$`),
-	'<number>': /^$/,
-	'<percentage>': /^%$/,
-	'<resolution>': /^(?:dpcm|dpi|dppx|x)$/,
-	'<time>': /^m?s$/,
+/** The functions that give a value of the type; the numeric ones are computed. */
+const FUNCTIONS: Record<string, RegExp> = {
+	'<color>':
+		/^(?:color|color-mix|contrast-color|device-cmyk|hsla?|hwb|lab|lch|light-dark|oklab|oklch|rgba?)\(/i,
+	'<image>':
+		/^(?:(?:-webkit-)?(?:cross-fade|image-set)|(?:repeating-)?(?:conic|linear|radial)-gradient|element|image|paint|src|url)\(/i,
+	'<transform-function>':
+		/^(?:matrix(?:3d)?|perspective|(?:rotate|scale|translate)(?:3d|x|y|z)?|skew[xy]?)\(/i,
+	'<url>': /^(?:src|url)\(/i,
+}
+/** What a registered numeric type is, as `kindOf` says it. */
+const KINDS: Record<string, string> = {
+	'<angle>': 'angle',
+	'<integer>': '',
+	'<length>': 'length',
+	'<length-percentage>': 'length',
+	'<number>': '',
+	'<percentage>': '%',
+	'<resolution>': 'resolution',
+	'<time>': 'time',
 }
 
 /**
@@ -286,31 +287,31 @@ const UNITS: Record<string, RegExp> = {
 export function fits(syntax: string, value: string): boolean {
 	const parts = tokens(value.trim()).filter(({ kind }) => kind !== 'space')
 	const isLate = parts.some(({ text }) => LATE.test(text))
-	if (parts.length > 1 && !isLate && syntax !== '<transform-list>') return false
+	const isList = syntax === '<transform-list>'
+	if (parts.length > 1 && !isLate && !isList) return false
+	const wanted = KINDS[syntax]
 	return parts.every(({ kind, text }) => {
-		const units = UNITS[syntax]
 		const late = SUBSTITUTED.exec(text)
 		if (late) return late[1] === undefined || fits(syntax, late[1])
+		if (ANY.test(text)) return true
 		if (parts.length === 1 && KEYWORD.test(text)) return true
-		const unit = NUMBER.exec(text)?.[1]?.toLowerCase()
-		if (!units) return unit === undefined
-		if (kind === 'function')
-			return !MATH.test(text) || computes(syntax, units, text)
-		if (unit === undefined) return false
-		if (syntax === '<integer>') return /^[+-]?\d+$/.test(text)
-		if (unit === '' && units.test('px')) return Number(text) === 0
-		return units.test(unit)
+		if (wanted === undefined)
+			return kind === 'function'
+				? (FUNCTIONS[isList ? '<transform-function>' : syntax]?.test(text) ??
+						true)
+				: syntax === '<color>'
+					? kind === 'word' && isColorName(text)
+					: isList && /^none$/i.test(text)
+		if (kind === 'word') {
+			if (syntax === '<integer>') return /^[+-]?\d+$/.test(text)
+			if (!NUMBER.test(text)) return false
+			if (wanted === 'length' && Number(text) === 0) return true
+			if (wanted === 'resolution' && text.startsWith('-')) return false
+		}
+		const found = kindOf(
+			text,
+			syntax.includes('percentage') ? wanted : undefined,
+		)
+		return found === undefined || found === wanted
 	})
-}
-
-/** The same for what a mathematical function computes with. */
-function computes(syntax: string, units: RegExp, text: string): boolean {
-	// Lengths divided by lengths give a number.
-	if (syntax === '<number>' || syntax === '<integer>' || OTHER.test(text))
-		return true
-	const found = [...text.matchAll(NUMBERS)].map((m) => m[1]?.toLowerCase())
-	return (
-		found.every((unit) => !unit || units.test(unit)) &&
-		(found.some(Boolean) || LATE.test(text))
-	)
 }

@@ -89,7 +89,8 @@ A value reaches the sheet as written, except:
   one without a type, or named by itself (`'--size': 20`), stays plain. A plain number for a
   variable that turns out to be registered as something else stops the build;
 - a registered variable takes only what its type can be. A browser drops the rest without a word, so
-  what is visibly of another type (`100% - 10px` or `20dp` for a length) stops the build;
+  what is of another type stops the build: `20dp` or `100% - 10px` for a length, `1turn / 90deg` (a
+  plain number) for an angle, `redd` for a color. The fallback of a `var()` is judged like the rest;
 - `transitionProperty` and `willChange` take camelCase names;
 - `content` and `hyphenateCharacter` get the quotes they need.
 

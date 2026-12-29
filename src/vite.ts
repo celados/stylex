@@ -45,6 +45,7 @@ const SHEET = realpathSync(
 	fileURLToPath(new URL('../sheet.css', import.meta.url)),
 )
 const SHEET_IMPORT = /^@(?:stylexjs|celados)\/stylex\/sheet\.css(\?.*)?$/
+const IS_URL = /[?&]url\b/
 const PLACEHOLDER = '.stylex-sheet-placeholder{--stylex-sheet:pending}'
 const SOURCE = /\.[cm]?[jt]sx?(?:\?|$)/
 /** Lightning CSS's `Features.LightDark`. */
@@ -78,6 +79,8 @@ type Built = {
 	onServer: boolean
 	/** The stylesheets it wrote. */
 	sheets: Set<string>
+	/** It never reaches the disk, so only the build that made it knows what became of it. */
+	isInMemory: boolean
 }
 const built = new Map<string, Map<string, Built>>()
 
@@ -100,7 +103,8 @@ const clientsOf = (project: ReadonlyMap<string, Built>): Built[] =>
 	[...project.values()].filter((one) => !one.onServer)
 
 /** What it wrote is no longer there, or another build has written over it. */
-function isGone({ entries, sheets }: Built): boolean {
+function isGone({ entries, isInMemory, onServer, sheets }: Built): boolean {
+	if (isInMemory) return !onServer
 	if (sheets.size === 0) return false
 	const css = [...sheets].map((file) =>
 		existsSync(file) ? readFileSync(file, 'utf8') : '',
@@ -186,6 +190,14 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 				)
 		},
 
+		// What an earlier build of the same project left behind says nothing about this one.
+		buildApp: {
+			order: 'pre',
+			async handler() {
+				built.delete(root)
+			},
+		},
+
 		configureVitest(vitest) {
 			vitest.defineCacheKeyGenerator(({ sourceCode }) =>
 				sourceCode.includes('stylex') ? false : undefined,
@@ -203,7 +215,8 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 		},
 
 		async load(id) {
-			if (!isSheet(id)) return null
+			// Its URL is Vite's to give.
+			if (!isSheet(id) || IS_URL.test(id)) return null
 			if (building) return PLACEHOLDER
 			const environment = this.environment
 			// The first page asks for the sheet before the modules that fill it.
@@ -342,16 +355,23 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 
 		generateBundle: {
 			order: 'post',
-			handler(_output, bundle) {
+			handler(_output, bundle, isWritten) {
 				if (!building) return
 				const own = current(entriesOf(this.environment.name), this)
 				const onServer = this.environment.config.consumer === 'server'
 				const name = this.environment.name
 				const project = projectOf(root)
-				const mine: Built = { entries: own, onServer, sheets: new Set() }
+				const mine: Built = {
+					entries: own,
+					onServer,
+					sheets: new Set(),
+					isInMemory: !isWritten,
+				}
 				project.set(name, mine)
 				const others = [...present(this)].filter(([other]) => other !== name)
-				const isLinked = onServer && others.some(([, one]) => !one.onServer)
+				const isLinked =
+					onServer &&
+					[...project].some(([other, one]) => names.has(other) && !one.onServer)
 				builtHere.add(name)
 				const fresh = others.filter(
 					([other, one]) => isFinal(other, this) || !isOutdated(one),
@@ -368,6 +388,15 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 						`${apart} The other environment was built from older files: build it again.`,
 					)
 				if (problem) this.error(problem)
+				const isAlone =
+					onServer &&
+					clientsOf(new Map(others)).length === 0 &&
+					[...own.values()].some(({ rules }) => rules.length > 0) &&
+					![...sheetFiles(bundle).files].some((file) => file in bundle)
+				if (isAlone)
+					this.warn(
+						'No client build to compare with: another process made it, or its files are no longer where it wrote them. A style only the server renders would be missing on the page. Build both with one builder, the client first.',
+					)
 			},
 		},
 
@@ -493,7 +522,7 @@ const HANDSHAKE: Plugin = {
 	apply: 'serve',
 	transform(code, id) {
 		// `?direct` is the sheet as a stylesheet, for a `<link>` or a server that inlines it.
-		if (!isSheet(id) || /[?&]direct\b/.test(id)) return null
+		if (!isSheet(id) || /[?&](?:direct|url)\b/.test(id)) return null
 		const seen = /\/\*! stylex (\w+) \*\//.exec(code)?.[1]
 		if (seen === undefined) return null
 		return {

@@ -106,7 +106,8 @@ test('serves the sheet as plain CSS to a server that inlines it', async () => {
 	await using app = await project(APP)
 	const server = await createServer({
 		...app.config(),
-		server: { middlewareMode: true },
+		// The sheet of this checkout is outside the project.
+		server: { middlewareMode: true, fs: { strict: false } },
 	})
 	try {
 		await server.transformRequest('/main.ts')
@@ -117,6 +118,8 @@ test('serves the sheet as plain CSS to a server that inlines it', async () => {
 		const sheet = await server.transformRequest(`${id?.id}?direct`)
 		expect(sheet?.code).toContain('var(--tone, green)')
 		expect(sheet?.code).not.toContain('import.meta')
+		const url = await server.transformRequest(`${id?.id}?url`)
+		expect(url?.code).toMatch(/export default ".*\/sheet\.css(?:\?t=\d+)?"/)
 	} finally {
 		await server.close()
 	}
