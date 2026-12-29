@@ -19,7 +19,7 @@ import {
 } from './compiler.ts'
 import { hash } from './compiler/hash.ts'
 import { stylexPackages } from './packages.ts'
-import { type Choice, watchResults } from './results.ts'
+import { createJudge, type Judge, watchResults } from './results.ts'
 
 export type StylexOptions = {
 	/** Cascade layers around StyleX's own. */
@@ -34,7 +34,6 @@ export type StylexOptions = {
 type Entry = {
 	code: string
 	rules: Rule[]
-	choices: readonly Choice[]
 	files: ReadonlySet<string>
 	/** When building: the state of those files, and of the module's own, it was compiled from. */
 	stamps: ReadonlyMap<string, string>
@@ -161,6 +160,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 			return own ? liveEntries(own, entries) : [...entries.values()]
 		})
 	const liveSheet = (): string => render(live())
+	const judge = createJudge()
 
 	const main: Plugin & VitestHook = {
 		name: 'stylex',
@@ -208,6 +208,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 		configureServer(created) {
 			server = created
 			sheet = devSheet(created, liveSheet)
+			answerPages(created, judge)
 		},
 
 		resolveId(specifier) {
@@ -263,11 +264,11 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 						entries.delete(id)
 						return null
 					}
+					judge.know(out.choices)
 					for (const file of out.files) this.addWatchFile(file)
 					entries.set(id, {
 						code,
 						rules: out.rules,
-						choices: out.choices,
 						files: new Set(out.files),
 						stamps: building ? stampsOf([id, ...out.files]) : new Map(),
 					})
@@ -332,15 +333,15 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 					})
 					// The browser shows the error when it asks for the module.
 					.catch(() => undefined)
-				if (out)
+				if (out) {
+					judge.know(out.choices)
 					entries.set(id, {
 						code,
 						rules: out.rules,
-						choices: out.choices,
 						files: new Set(out.files),
 						stamps: new Map(),
 					})
-				else if (out === null) entries.delete(id)
+				} else if (out === null) entries.delete(id)
 			}
 			sheet?.changed()
 			return [...affected]
@@ -411,7 +412,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 					if (name in bundle) mine.sheets.add(path.join(to, name))
 		},
 	}
-	return [main, handshake(() => live().flatMap((entry) => entry.choices))]
+	return [main, handshake]
 
 	/** One this build made itself is not made again, unless it is watching. */
 	function isFinal(name: string, context: Rollup.PluginContext): boolean {
@@ -532,7 +533,7 @@ function devSheet(server: ViteDevServer, current: () => string): DevSheet {
  * whole first import graph has arrived. So the sheet reports which one it is once it runs. It also
  * brings what finds elements with two results.
  */
-const handshake = (choices: () => readonly Choice[]): Plugin => ({
+const handshake: Plugin = {
 	name: 'stylex:handshake',
 	enforce: 'post',
 	apply: 'serve',
@@ -549,18 +550,26 @@ import.meta.hot?.on('${STALE}', () => {
 	return import(/* @vite-ignore */ url.href)
 })
 import.meta.hot?.send('${EVENT}', '${seen}')
-;(${watchResults.toString()})(${JSON.stringify(unique(choices()))})`,
+;(${watchResults.toString()})(import.meta.hot, '${CLASSES}', '${CONFLICTS}')`,
 			map: null,
 		}
 	},
-})
+}
 
-/** A style the server and the client both compiled is there twice. */
-const unique = (choices: readonly Choice[]): Choice[] => [
-	...new Map(
-		choices.map((choice) => [choice.flat().join(' '), choice]),
-	).values(),
-]
+/** A page asks which of the `class` attributes it shows hold two results. */
+const CLASSES = 'stylex:classes'
+const CONFLICTS = 'stylex:conflicts'
+
+function answerPages(server: ViteDevServer, judge: Judge): void {
+	for (const environment of Object.values(server.environments))
+		environment.hot.on(CLASSES, (seen: unknown, client) => {
+			if (!Array.isArray(seen)) return
+			const conflicts = judge.conflicts(
+				seen.filter((name) => typeof name === 'string'),
+			)
+			if (conflicts.length > 0) client.send(CONFLICTS, conflicts)
+		})
+}
 
 const imported = new WeakSet<EnvironmentModuleNode>()
 const firsts = new WeakMap<DevEnvironment, Set<EnvironmentModuleNode>>()
