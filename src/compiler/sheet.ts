@@ -1,7 +1,8 @@
-import type { Rule } from './rule.ts'
+import type { Rule, VariableNumber } from './rule.ts'
 
 import { RANK } from './condition.ts'
 import { StylexError } from './error.ts'
+import { fits } from './value.ts'
 
 export type LayerOptions = {
 	/** Layers that lose to StyleX, in order: a reset, prose styles. */
@@ -14,6 +15,28 @@ export type LayerOptions = {
 
 const LAYERS = 10
 const text = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * A registered variable given a number of another kind by its bare name, `'--size': 20`: the module
+ * that writes it cannot know the type, and a browser drops the value.
+ */
+function misfits(rules: Iterable<Rule>): void {
+	const types = new Map<string, string>()
+	const numbers: VariableNumber[] = []
+	for (const rule of rules) {
+		if (rule.registers) types.set(rule.key.slice(1), rule.registers)
+		numbers.push(...(rule.numbers ?? []))
+	}
+	for (const [name, value] of numbers) {
+		const syntax = types.get(name)
+		if (syntax === undefined) continue
+		if (value === undefined ? syntax === '<number>' : fits(syntax, value))
+			continue
+		throw new StylexError(
+			`\`${name}\` is registered as ${syntax}, and a style sets it to ${value === undefined ? 'a run-time value' : `\`${value}\``} by its name. Set it through its group, \`[vars.name]\`, which knows the type.`,
+		)
+	}
+}
 
 /**
  * The stylesheet for a set of rules. A pure function of the set: neither the order modules were
@@ -33,6 +56,7 @@ export function renderSheet(
 			)
 		unique.set(rule.key, rule)
 	}
+	misfits(unique.values())
 	const sorted = [...unique.values()].sort(
 		(a, b) =>
 			a.priority - b.priority ||

@@ -121,7 +121,7 @@ for (const name of [...properties.keys()].sort()) {
 const deep = [...ranks].filter(([, r]) => r < 1).map(([n]) => n)
 // Authors write these through their longhands (compiler/shorthands.ts), so they need no rank.
 const banned =
-	/^(animation|background|border|border-(top|right|bottom|left|block|inline)(-(start|end))?)$/
+	/^(page-break-\w+|animation|background|border|border-(top|right|bottom|left|block|inline)(-(start|end))?)$/
 if (deep.some((name) => !banned.test(name)))
 	throw new Error(`shorthands nested too deep: ${deep.join(', ')}`)
 

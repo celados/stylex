@@ -28,10 +28,14 @@ const ONE_KEY: Record<string, string> = {
 	marginBlockEnd: 'marginBottom',
 	overflowBlock: 'overflowY',
 	overflowInline: 'overflowX',
+	overscrollBehaviorBlock: 'overscrollBehaviorY',
+	overscrollBehaviorInline: 'overscrollBehaviorX',
 	paddingBlockStart: 'paddingTop',
 	paddingBlockEnd: 'paddingBottom',
 	scrollMarginBlockStart: 'scrollMarginTop',
 	scrollMarginBlockEnd: 'scrollMarginBottom',
+	scrollPaddingBlockStart: 'scrollPaddingTop',
+	scrollPaddingBlockEnd: 'scrollPaddingBottom',
 	insetBlockStart: 'top',
 	insetBlockEnd: 'bottom',
 	// Older names of the same property.
@@ -39,15 +43,15 @@ const ONE_KEY: Record<string, string> = {
 	gridRowGap: 'rowGap',
 	gridColumnGap: 'columnGap',
 	wordWrap: 'overflowWrap',
-	pageBreakAfter: 'breakAfter',
-	pageBreakBefore: 'breakBefore',
-	pageBreakInside: 'breakInside',
 }
 
 // These set several unrelated longhands at once, so which style wins would depend on more than the
 // property's own key.
 const BANNED: Record<string, string> = {
 	all: 'reset the properties you mean',
+	pageBreakAfter: "use breakAfter, whose `'page'` is what `'always'` was",
+	pageBreakBefore: "use breakBefore, whose `'page'` is what `'always'` was",
+	pageBreakInside: 'use breakInside',
 	animation: 'use animationName, animationDuration, …',
 	background: 'use backgroundColor, backgroundImage, …',
 	border: 'use borderWidth, borderStyle and borderColor',
@@ -78,10 +82,16 @@ export function mergeKey(key: string): string {
 	return ONE_KEY[key] ?? key
 }
 
+/** `[vars.accent]: value` sets the variable itself. */
+export function styleKey(key: string): string {
+	return /^var\((--[^,()]+)\)$/.exec(key)?.[1] ?? key
+}
+
 const cache = new Map<string, Property>()
 
 /** The property a style key names, or an error for one the compiler cannot place in the cascade. */
 export function property(key: string): Property {
+	if (key.startsWith('--')) return { name: key, rank: 3, unit: 'none' }
 	const known = cache.get(key)
 	if (known) return known
 	const found = lookup(key)
@@ -90,7 +100,6 @@ export function property(key: string): Property {
 }
 
 function lookup(key: string): Property {
-	if (key.startsWith('--')) return { name: key, rank: 3, unit: 'none' }
 	const hint = Object.hasOwn(BANNED, key) ? BANNED[key] : undefined
 	if (hint) throw new StylexError(`\`${key}\` is not supported: ${hint}.`)
 	if (key.includes('-'))

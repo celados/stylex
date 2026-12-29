@@ -64,12 +64,29 @@ const AT_RULES: Record<string, number> = {
 	// Where a transition starts from: it only shows when it beats the style it leads to.
 	'@starting-style': 400,
 }
+/** Valid states without a place of their own: they weigh what an attribute does. */
+const PLAIN_STATES = new Set(
+	`active-view-transition active-view-transition-type buffering defined has-slotted heading host
+	host-context interest-source interest-target muted open popover-open root scope seeking stalled
+	state target-after target-before target-current user-valid volume-locked`
+		.split(/\s+/)
+		.map((name) => `:${name}`),
+)
+const ELEMENTS = new Set(
+	`after backdrop before checkmark column cue cue-region details-content file-selector-button
+	first-letter first-line grammar-error highlight marker part picker picker-icon placeholder
+	scroll-button scroll-marker scroll-marker-group search-text selection slotted spelling-error
+	target-text view-transition view-transition-group view-transition-image-pair
+	view-transition-new view-transition-old`
+		.split(/\s+/)
+		.map((name) => `::${name}`),
+)
 /** Wider than any sum of conditions, so a property's rank decides before they do. */
 export const RANK = 10_000
 /** Past every rank a property has. */
 export const PSEUDO_ELEMENT = 5 * RANK
 
-const pseudoClass = (name: string): number => PSEUDO_CLASSES[name] ?? 40
+const PLAIN = 40
 
 export type Relation =
 	| 'ancestor'
@@ -90,8 +107,6 @@ const RELATIONS: Record<
 	siblingAfter: { weight: 40, selector: (s) => `:where(:has(~ ${s}))` },
 }
 
-const relational = new Map<string, number>()
-
 export function isRelation(name: string): name is Relation {
 	return Object.hasOwn(RELATIONS, name)
 }
@@ -106,48 +121,145 @@ export function when(
 		throw new StylexError(
 			`stylex.when.${relation}: expected a pseudo-class or an attribute selector, got \`${state}\`.`,
 		)
-	const { weight, selector } = RELATIONS[relation]
-	const key = selector(`.${marker}${state}`)
-	relational.set(key, weight + compoundWeight(split(state)) / 100)
-	return key
+	if (
+		RELATIONS[relation].selector('').includes(':has(') &&
+		/:has\(/i.test(state)
+	)
+		throw new StylexError(
+			`stylex.when.${relation}: \`${state}\` would put one \`:has()\` in another, which matches nothing.`,
+		)
+	split(state)
+	return `:when(${relation} .${marker} ${state})`
 }
 
+/** What `when()` wrote: the marker's place, its class and the state, read back. */
+const WHEN = /^:when\((\w+) (\.[\w-]+) (.*)\)$/s
+
+/** One simple selector. A class or an id is its own name; a type (`div`) is no part at all. */
 type Part = { name: string; element: boolean; argument: string }
 
+const BRACKETS: Record<string, string> = { '(': ')', '[': ']' }
+
+/** Where the bracket, string or single character at `from` ends. */
+function skip(text: string, from: number): number {
+	const c = text[from] ?? ''
+	// A code point takes the space after it along: `\\32 xl` is `2xl`.
+	if (c === '\\')
+		return (
+			from +
+			(/^\\(?:[\da-f]{1,6}\s?|[\s\S])/i.exec(text.slice(from))?.[0].length ?? 1)
+		)
+	const close = c === '"' || c === "'" ? c : BRACKETS[c]
+	if (!close) return from + 1
+	let at = from + 1
+	while (at < text.length && text[at] !== close)
+		at = close === c ? at + (text[at] === '\\' ? 2 : 1) : skip(text, at)
+	if (at >= text.length)
+		throw new StylexError(`Unclosed \`${c}\` in the selector \`${text}\`.`)
+	return at + 1
+}
+
+const TYPE = /^(?:(?:\*|[a-z][\w-]*)?\|)?(?:\*|[a-z][\w-]*)/i
+const NAMED = /^[.#](?:[\w-]|[^\0-\x7f]|\\(?:[\da-f]{1,6}\s?|.))+/i
+
 /** The simple selectors of a compound one: `:hover:not(.a)` → `:hover`, `:not`. */
-function split(selector: string): Part[] {
+function split(selector: string, inside = false): Part[] {
 	const parts: Part[] = []
-	let i = 0
+	let i = inside ? (TYPE.exec(selector)?.[0].length ?? 0) : 0
 	while (i < selector.length) {
-		const name = /^(?:::?-?[a-zA-Z][\w-]*|\[)/.exec(selector.slice(i))?.[0]
+		const rest = selector.slice(i)
+		const named = inside && NAMED.exec(rest)?.[0]
+		if (named) {
+			parts.push({ name: named, element: false, argument: '' })
+			i += named.length
+			continue
+		}
+		const name = /^(?:::?-?[a-z][\w-]*|\[)/i.exec(rest)?.[0]
 		if (!name)
 			throw new StylexError(`Cannot read the selector \`${selector}\`.`)
 		let end = i + name.length
-		const open = end + 1
-		if (name === '[' || selector[end] === '(') {
-			let depth = name === '[' ? 1 : 0
-			let quote = ''
-			for (; end < selector.length; end++) {
-				const c = selector[end] ?? ''
-				if (quote) quote = c === quote ? '' : quote
-				else if (c === '"' || c === "'") quote = c
-				else if (c === '(' || c === '[') depth++
-				else if ((c === ')' || c === ']') && --depth === 0) break
-			}
-			if (depth > 0)
-				throw new StylexError(
-					`Unclosed bracket in the selector \`${selector}\`.`,
-				)
-			end++
+		const open = name === '[' ? end : end + 1
+		if (name === '[') end = skip(selector, i)
+		else if (selector[end] === '(') {
+			end = skip(selector, end)
+			if (selector.slice(open, end - 1).trim() === '')
+				throw new StylexError(`\`${name}()\` has nothing in its parentheses.`)
 		}
-		parts.push({
-			name,
-			element: name.startsWith('::'),
-			argument: selector.slice(open, Math.max(open, end - 1)),
-		})
+		parts.push(
+			part(name.toLowerCase(), selector.slice(open, Math.max(open, end - 1))),
+		)
 		i = end
 	}
 	return parts
+}
+
+/** States whose argument is a list of selectors. */
+const TAKES_SELECTORS =
+	/^:(?:is|where|not|has|host|host-context|current|:slotted|:cue)$/
+
+const NEEDS_ARGUMENT =
+	/^:(?:is|where|not|has|dir|lang|state|host-context|active-view-transition-type|nth-.*|:part|:slotted|:highlight|:picker)$/
+
+function part(name: string, argument: string): Part {
+	const element = name.startsWith('::')
+	if (!known(name, element))
+		throw new StylexError(
+			`\`${name}\` is not a pseudo-${element ? 'element' : 'class'} this compiler knows; a browser drops what it cannot read without a word.`,
+		)
+	const isKnown =
+		name !== '[' && !/^:(?:-|:|host$|current$|heading$)/.test(name)
+	const isBare = argument.trim() === ''
+	if (
+		isBare ? NEEDS_ARGUMENT.test(name) : isKnown && !NEEDS_ARGUMENT.test(name)
+	)
+		throw new StylexError(
+			argument
+				? `\`${name}\` takes no argument.`
+				: `\`${name}()\` needs an argument.`,
+		)
+	const selectors = TAKES_SELECTORS.test(name)
+		? argument
+		: /^:nth-(?:last-)?child$/.test(name)
+			? /\sof\s+(.*)$/is.exec(argument)?.[1]
+			: undefined
+	if (selectors) {
+		const text = selectors.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '""')
+		if (text.includes('::'))
+			throw new StylexError(
+				`\`${name}(${argument})\`: a pseudo-element cannot be inside a pseudo-class.`,
+			)
+		if (name === ':has' && /:has\(/i.test(text))
+			throw new StylexError(
+				`\`${name}(${argument})\`: one \`:has()\` inside another matches nothing.`,
+			)
+		// Read for its mistakes: a browser drops the rule, or in `:is()` the argument.
+		for (const one of list(selectors)) compounds(one, name === ':has')
+	}
+	return { name, element, argument }
+}
+
+/** The compound selectors of `main > div.card:hover`, each as its parts. */
+function compounds(selector: string, relative = false): Part[][] {
+	const out: Part[][] = []
+	let rest = selector.trim()
+	if (relative) rest = rest.replace(/^[>+~]\s*/, '')
+	for (;;) {
+		let end = 0
+		while (end < rest.length && !/[\s>+~]/.test(rest[end] ?? ''))
+			end = skip(rest, end)
+		if (end === 0)
+			throw new StylexError(`Cannot read the selector \`${selector}\`.`)
+		out.push(split(rest.slice(0, end), true))
+		if (end >= rest.length) return out
+		rest = rest.slice(end).replace(/^\s*[>+~]?\s*/, '')
+	}
+}
+
+function known(name: string, element: boolean): boolean {
+	if (name === '[' || /^::?-(?:webkit|moz|ms)-/.test(name)) return true
+	return element
+		? ELEMENTS.has(name)
+		: Object.hasOwn(PSEUDO_CLASSES, name) || PLAIN_STATES.has(name)
 }
 
 /**
@@ -161,33 +273,26 @@ function compoundWeight(parts: readonly Part[]): number {
 }
 
 function partWeight({ argument, name }: Part): number {
-	const own = pseudoClass(name)
+	const own = PSEUDO_CLASSES[name] ?? PLAIN
 	if (name !== ':is' && name !== ':where') return own
-	// As heavy as what it stands for, unless that describes the element's surroundings.
-	return Math.max(
-		own,
-		...list(argument).map((one) =>
-			/^[:[]/.test(one) && !/[\s>+~](?![^([]*[)\]])/.test(one)
-				? compoundWeight(split(one))
-				: 0,
-		),
-	)
+	return Math.max(own, ...list(argument).map(argumentWeight))
+}
+
+/** As heavy as what it stands for, unless that describes the element's surroundings. */
+function argumentWeight(selector: string): number {
+	const [only, ...others] = compounds(selector)
+	return only && others.length === 0 ? compoundWeight(only) : 0
 }
 
 /** The members of a selector list, split at its own commas. */
 function list(text: string): string[] {
 	const out: string[] = []
-	let depth = 0
 	let from = 0
-	for (let i = 0; i <= text.length; i++) {
-		const c = text[i]
-		if (c === '(' || c === '[') depth++
-		else if (c === ')' || c === ']') depth--
-		else if ((c === ',' && depth === 0) || c === undefined) {
+	for (let i = 0; i <= text.length; i = i < text.length ? skip(text, i) : i + 1)
+		if (i === text.length || text[i] === ',') {
 			out.push(text.slice(from, i).trim())
 			from = i + 1
 		}
-	}
 	return out
 }
 
@@ -203,7 +308,12 @@ export function isCondition(key: string): boolean {
 }
 
 export function condition(raw: string): Condition {
-	const text = raw.trim().replace(/\s+/g, ' ')
+	// Outside strings, white space only separates.
+	const text = raw
+		.trim()
+		.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\s+/g, (_, quoted) =>
+			typeof quoted === 'string' ? quoted : ' ',
+		)
 	let found = cache.get(text)
 	if (!found) {
 		found = read(text)
@@ -212,19 +322,35 @@ export function condition(raw: string): Condition {
 	return found
 }
 
+/** Refuses an at-rule whose text would not end where it is written. */
+function balanced(text: string): void {
+	for (let i = 0; i < text.length; i = skip(text, i))
+		if (/[{};)\]]/.test(text[i] ?? '') || text.startsWith('/*', i))
+			throw new StylexError(`Unexpected \`${text[i]}\` in \`${text}\`.`)
+}
+
+const atRule = (text: string): string =>
+	/^@[\w-]+/.exec(text)?.[0].toLowerCase() ?? '@'
+
 function read(text: string): Condition {
 	if (text.startsWith('@')) {
-		const name = /^@[a-z-]+/.exec(text)?.[0] ?? '@'
-		const weight = AT_RULES[name]
+		const weight = AT_RULES[atRule(text)]
 		if (weight === undefined)
 			throw new StylexError(
 				`\`${text}\`: only @media, @container, @supports and @starting-style can be conditions.`,
 			)
+		balanced(text)
 		return { kind: 'at-rule', text, weight }
 	}
-	const relation = relational.get(text)
-	if (relation !== undefined)
-		return { kind: 'pseudo-class', text, weight: relation }
+	const [, relation = '', marker = '', state = ''] = WHEN.exec(text) ?? []
+	if (isRelation(relation)) {
+		const { selector, weight } = RELATIONS[relation]
+		return {
+			kind: 'pseudo-class',
+			text: selector(marker + state),
+			weight: weight + compoundWeight(split(state)) / 100,
+		}
+	}
 	const parts = split(text)
 	const elements = parts.filter((p) => p.element).length
 	if (elements > 0 && !parts.at(-1)?.element && !parts[0]?.element)
@@ -260,7 +386,7 @@ export function branches<Value>(
 			weight: leaf.weight + weight,
 		}))
 		if (kind !== 'at-rule' || leaves.length === 0) return leaves
-		const name = text.split(' ', 1)[0] ?? text
+		const name = atRule(text)
 		const missing =
 			(heaviest.get(name) ?? 0) - Math.min(...leaves.map((l) => l.weight))
 		if (missing > 0)
@@ -273,12 +399,20 @@ export function branches<Value>(
 	})
 }
 
+/** Media features with one value at a time; a wide-gamut screen, say, matches several. */
+const ONE_VALUE =
+	/^(?:prefers-[a-z-]+|forced-colors|inverted-colors|orientation|hover|pointer|display-mode|scripting|update)$/
+
 /** Whether two conditions visibly never hold at once, so that which one wins cannot matter. */
 export function exclusive(a: string, b: string): boolean {
 	if (a === `:not(${b})` || b === `:not(${a})`) return true
-	const attribute = /^\[([\w-]+)=(["']?)([^"'\]]*)\2\]$/
+	const attribute =
+		/^\[\s*([\w-]+)\s*=\s*(?:"([^"\\]*)"|'([^'\\]*)'|([\w-]+))\s*\]$/
 	const [x, y] = [attribute.exec(a), attribute.exec(b)]
-	if (x && y) return x[1] === y[1] && x[3] !== y[3]
+	// HTML compares the values of some attributes (`type`) without regard to case.
+	const name = (m: RegExpExecArray) => m[1]?.toLowerCase()
+	const value = (m: RegExpExecArray) => (m[2] ?? m[3] ?? m[4])?.toLowerCase()
+	if (x && y) return name(x) === name(y) && value(x) !== value(y)
 	if (!a.startsWith('@media') || !b.startsWith('@media')) return false
 	if (/\b(?:not|or)\b|,/.test(a + b)) return false
 	const features = (text: string) =>
@@ -291,10 +425,18 @@ export function exclusive(a: string, b: string): boolean {
 	const theirs = features(b)
 	for (const [feature, value] of features(a))
 		if (
-			!feature?.startsWith('any-') &&
+			feature !== undefined &&
+			ONE_VALUE.test(feature) &&
 			theirs.has(feature) &&
 			theirs.get(feature) !== value
 		)
 			return true
 	return false
+}
+
+/** Whether a selector is one `:where()` and nothing else, so it has no specificity already. */
+export function isWhere(text: string): boolean {
+	return (
+		text.startsWith(':where(') && skip(text, ':where'.length) === text.length
+	)
 }

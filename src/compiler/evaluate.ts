@@ -3,7 +3,7 @@ import type { Node } from 'oxc-parser'
 import type { Rule } from './rule.ts'
 
 import { isRelation, when } from './condition.ts'
-import { locate, StylexError } from './error.ts'
+import { locate, MissingStyle, StylexError } from './error.ts'
 import {
 	createTheme,
 	defineVars,
@@ -14,9 +14,17 @@ import {
 	VarGroup,
 	type VarOptions,
 	viewTransitionClass,
+	type Type,
 } from './globals.ts'
 import { hash } from './hash.ts'
-import { apiName, eachChild, type Module, unwrap } from './module.ts'
+import {
+	apiName,
+	eachChild,
+	type Module,
+	patternNames,
+	rootName,
+	unwrap,
+} from './module.ts'
 import {
 	compileStyle,
 	Dynamic,
@@ -24,7 +32,8 @@ import {
 	type RawStyle,
 	type Style,
 } from './style.ts'
-import { firstThatWorks } from './value.ts'
+import { Chain, firstThatWorks } from './value.ts'
+import { isAssigned, writtenAt } from './writes.ts'
 
 /** Thrown when evaluation needs an import nobody has resolved yet; the caller resolves and retries. */
 export class Unresolved extends Error {
@@ -45,11 +54,23 @@ export type Program = VarOptions & {
 	values: Map<string, Evaluated>
 }
 
+/** A top-level constant that holds an object or an array. */
+export type Constant = { module: Module; name: string }
+
 /** A value with everything the sheet needs for it to mean something. */
 export type Evaluated = {
 	value: unknown
 	rules: Map<string, Rule>
 	files: Set<string>
+	/** The registered variables it reads. */
+	types: Map<string, Type>
+	/**
+	 * The objects and arrays it reads from. Code could change one, so the module that declares it
+	 * freezes it: what a style was compiled from is then what the program has.
+	 */
+	frozen: Map<string, Constant>
+	/** A definition is compiled in its own module, which freezes what it reads there. */
+	isDefinition: boolean
 }
 
 /** `stylex.defineMarker()`: a class other elements' conditions look for. */
@@ -93,12 +114,16 @@ class Fn {
 	}
 }
 
+type Origin = { module: Module; name: string }
 type Scope = {
 	module: Module
 	locals: ReadonlyMap<string, unknown> | undefined
 	/** Parameters of the dynamic style being compiled: known only at run time. */
 	unknown?: ReadonlySet<string>
 }
+
+/** A local that is declared further down: reading it now throws in JavaScript. */
+const NOT_YET = Symbol('not yet')
 
 const refuse = (message: string): never => {
 	throw new StylexError(message)
@@ -108,7 +133,14 @@ const refuse = (message: string): never => {
 export class Evaluator {
 	readonly program: Program
 	/** What the value being evaluated has needed so far. */
-	#needs: Evaluated = { value: undefined, rules: new Map(), files: new Set() }
+	#needs: Evaluated = {
+		value: undefined,
+		rules: new Map(),
+		files: new Set(),
+		types: new Map(),
+		frozen: new Map(),
+		isDefinition: false,
+	}
 	#running = new Set<string>()
 
 	constructor(program: Program) {
@@ -125,6 +157,23 @@ export class Evaluator {
 		this.#running.add(id)
 		try {
 			const found = this.collect(module, () => this.#bind(module, name))
+			const binding = module.bindings.get(name)
+			if (binding?.kind === 'value') {
+				const init = unwrap(binding.init)
+				if (init.type === 'CallExpression' && apiName(module, init.callee)) {
+					refuseForeign(module, found)
+					found.isDefinition = true
+				} else if (isMutable(found.value)) {
+					const at = writtenAt(module, name)
+					if (at)
+						locate(module.file, at, () =>
+							refuse(
+								`This changes \`${name}\`, and a style reads what it is declared as.`,
+							),
+						)
+					found.frozen.set(id, { module, name })
+				}
+			}
 			this.program.values.set(id, found)
 			return found
 		} finally {
@@ -139,6 +188,9 @@ export class Evaluator {
 			value: undefined,
 			rules: new Map(),
 			files: new Set([module.file]),
+			types: new Map(),
+			frozen: new Map(),
+			isDefinition: false,
 		}
 		this.#needs = own
 		try {
@@ -152,6 +204,10 @@ export class Evaluator {
 	#use(found: Evaluated): unknown {
 		for (const [key, rule] of found.rules) this.#needs.rules.set(key, rule)
 		for (const file of found.files) this.#needs.files.add(file)
+		for (const [name, type] of found.types) this.#needs.types.set(name, type)
+		if (!found.isDefinition)
+			for (const [id, constant] of found.frozen)
+				this.#needs.frozen.set(id, constant)
 		return found.value
 	}
 
@@ -171,25 +227,19 @@ export class Evaluator {
 			case 'import':
 				return this.#import(module, binding.from, binding.name)
 			case 'function':
-				return new Fn(binding.params, binding.body, {
-					module,
-					locals: undefined,
-				})
+				return isAssigned(module, name)
+					? refuse(`\`${name}\` is changed, so what it does is not known.`)
+					: new Fn(binding.params, binding.body, { module, locals: undefined })
 			case 'opaque':
 				return refuse(
 					`\`${name}\` ${binding.why}, so its value is not known when compiling.`,
 				)
-			case 'value': {
-				if (mutates(module, name))
-					refuse(
-						`\`${name}\` is changed after it is declared; styles read its declaration.`,
-					)
+			case 'value':
 				return this.expression(
 					binding.init,
 					{ module, locals: undefined },
 					name,
 				)
-			}
 			default: {
 				const never: never = binding
 				return never
@@ -200,27 +250,54 @@ export class Evaluator {
 	#import(module: Module, from: string, name: string): unknown {
 		const target = this.program.load(from, module.file)
 		this.#needs.files.add(target.file)
-		if (name === '*') return new Namespace(target)
-		const found = this.#export(target, name)
-		if (!found) refuse(`${target.file} has no export \`${name}\`.`)
-		return found && this.#use(found)
+		return this.#exported(target, name)
 	}
 
-	#export(module: Module, name: string): Evaluated | undefined {
+	#exported(module: Module, name: string): unknown {
+		if (name === '*') return new Namespace(module)
+		const files = new Set<string>()
+		const found = this.#origin(module, name, files, new Set())
+		if (!found) return refuse(`${module.file} has no export \`${name}\`.`)
+		for (const file of files) this.#needs.files.add(file)
+		return found.name === '*'
+			? new Namespace(found.module)
+			: this.#use(this.binding(found.module, found.name))
+	}
+
+	/** The declaration an export leads to, through every module that passes it on. */
+	#origin(
+		module: Module,
+		name: string,
+		files: Set<string>,
+		seen: Set<string>,
+	): Origin | undefined {
+		const at = `${module.file}\0${name}`
+		if (seen.has(at)) return undefined
+		seen.add(at)
+		files.add(module.file)
 		const own = module.exports.get(name)
-		if (own?.kind === 'local') return this.binding(module, own.name)
-		if (own)
-			return this.collect(module, () =>
-				this.#import(module, own.from, own.name),
-			)
+		const passed = own?.kind === 'local' ? module.bindings.get(own.name) : own
+		if (own?.kind === 'local' && !(passed && 'from' in passed))
+			return { module, name: own.name }
+		if (passed && 'from' in passed) {
+			const target = this.program.load(passed.from, module.file)
+			return passed.name === '*'
+				? { module: target, name: '*' }
+				: this.#origin(target, passed.name, files, seen)
+		}
 		if (name === 'default') return undefined
+		let found: Origin | undefined
 		for (const from of module.stars) {
 			const target = this.program.load(from, module.file)
-			const found = this.#export(target, name)
-			if (found)
-				return { ...found, files: new Set([...found.files, module.file]) }
+			const next = this.#origin(target, name, files, new Set(seen))
+			if (!next) continue
+			if (found && (found.module !== next.module || found.name !== next.name))
+				return refuse(
+					`${module.file} passes on two different exports \`${name}\` (${found.module.file}, ${next.module.file}).`,
+				)
+			found = next
 		}
-		return undefined
+		return found
 	}
 
 	/** `name` is the binding the expression initialises: `defineVars` derives its names from it. */
@@ -294,8 +371,10 @@ export class Evaluator {
 				return this.#member(node, scope)
 			case 'ArrowFunctionExpression':
 			case 'FunctionExpression':
-				if (!node.body || node.async)
-					return refuse('This function cannot run when compiling.')
+				if (!node.body || node.async || node.generator || node.id)
+					return refuse(
+						'Only a plain function without a name of its own can run when compiling.',
+					)
 				return new Fn(node.params, node.body, scope)
 			case 'CallExpression':
 				return this.#call(node, scope, name)
@@ -310,6 +389,16 @@ export class Evaluator {
 		const value = this.expression(node, scope)
 		if (typeof value === 'string' || typeof value === 'number')
 			return String(value)
+		const [only, ...others] = value instanceof Fallbacks ? value.values : []
+		// Part of a longer value, so no property completes its last one.
+		if (only instanceof Chain && others.length === 0)
+			return only.text((last) =>
+				typeof last === 'string'
+					? last
+					: refuse(
+							`Write ${last} with its unit: inside a template a number is not completed.`,
+						),
+			)
 		return locate(scope.module.file, node, () =>
 			refuse(
 				`Expected a string or a number in a template, got ${kind(value)}.`,
@@ -318,12 +407,18 @@ export class Evaluator {
 	}
 
 	#identifier(name: string, scope: Scope): unknown {
-		if (scope.locals?.has(name)) return scope.locals.get(name)
+		if (scope.locals?.has(name)) {
+			const value = scope.locals.get(name)
+			return value === NOT_YET
+				? refuse(`\`${name}\` is read before it is declared.`)
+				: value
+		}
 		if (scope.unknown?.has(name))
 			return refuse(
 				`\`${name}\` is a parameter; it can only be a property's value.`,
 			)
-		if (name === 'undefined') return undefined
+		if (name === 'undefined' && !scope.module.bindings.has(name))
+			return undefined
 		return this.#use(this.binding(scope.module, name))
 	}
 
@@ -350,19 +445,18 @@ export class Evaluator {
 				refuse('Only plain properties are supported.'),
 			)
 		if (!member.computed) {
-			if (member.key.type === 'Identifier') return member.key.name
-			if (member.key.type === 'Literal') return String(member.key.value)
+			if (member.key.type === 'Identifier') return safeKey(member.key.name)
+			if (member.key.type === 'Literal')
+				return safeKey(String(member.key.value))
 		}
-		const text = this.#text(member.key, scope)
-		// `[vars.accent]: value` sets the variable itself.
-		return /^var\((--[^,()]+)\)$/.exec(text)?.[1] ?? text
+		return safeKey(this.#text(member.key, scope))
 	}
 
 	#member(
 		node: Extract<Node, { type: 'MemberExpression' }>,
 		scope: Scope,
 	): unknown {
-		const api = apiName(scope.module, node)
+		const api = apiOf(node, scope)
 		if (api) return refuse(`stylex.${api} is used as a value; call it.`)
 		const object = this.expression(node.object, scope)
 		if (node.property.type === 'PrivateIdentifier')
@@ -371,33 +465,26 @@ export class Evaluator {
 			!node.computed && node.property.type === 'Identifier'
 				? node.property.name
 				: this.#text(node.property, scope)
-		if ((object === null || object === undefined) && node.optional)
-			return undefined
 		return this.#property(object, key)
 	}
 
 	#property(object: unknown, key: string): unknown {
-		if (object instanceof Namespace) {
-			const found = this.#export(object.module, key)
-			if (!found)
-				return refuse(`${object.module.file} has no export \`${key}\`.`)
-			return this.#use(found)
-		}
+		if (object instanceof Namespace) return this.#exported(object.module, key)
 		if (object instanceof VarGroup) {
 			if (key === '__varGroupHash__') return object.className
 			const name = object.vars.get(key)
-			return name
-				? `var(${name})`
-				: refuse(`These variables do not define \`${key}\`.`)
+			if (!name) return refuse(`These variables do not define \`${key}\`.`)
+			const type = object.types.get(key)
+			if (type) this.#needs.types.set(name, type)
+			return `var(${name})`
 		}
 		if (object instanceof Styles)
-			return (
-				object.entries.get(key) ??
-				refuse(`These styles do not define \`${key}\`.`)
-			)
+			return object.entries.get(key) ?? missingStyle(key)
 		if (typeof object === 'string' || Array.isArray(object)) {
 			if (key === 'length') return object.length
-			const item: unknown = /^\d+$/.test(key) ? object[Number(key)] : undefined
+			const item: unknown = /^(?:0|[1-9]\d*)$/.test(key)
+				? object[Number(key)]
+				: undefined
 			return (
 				item ??
 				refuse(
@@ -420,14 +507,21 @@ export class Evaluator {
 		scope: Scope,
 		name?: string,
 	): unknown {
-		const api = apiName(scope.module, node.callee)
+		const api = apiOf(node.callee, scope)
 		const args = () =>
 			node.arguments.map((arg) =>
 				arg.type === 'SpreadElement'
 					? refuse('Spread arguments cannot be evaluated when compiling.')
 					: this.expression(arg, scope),
 			)
-		if (api) return this.#api(api, node, args, scope, name)
+		if (api) {
+			const most = ARITY[api] ?? (api.includes('.') ? 1 : undefined)
+			if (most !== undefined && node.arguments.length > most)
+				return refuse(
+					`stylex.${api} takes ${most || 'no'} argument${most > 1 ? 's' : ''}.`,
+				)
+			return this.#api(api, node, args, scope, name)
+		}
 		const method = unwrap(node.callee)
 		if (
 			method.type === 'MemberExpression' &&
@@ -441,7 +535,9 @@ export class Evaluator {
 				if (
 					method.property.name !== 'from' ||
 					!isPlain(source) ||
-					typeof source['length'] !== 'number'
+					Object.keys(source).join() !== 'length' ||
+					typeof source['length'] !== 'number' ||
+					!(fn === undefined || fn instanceof Fn)
 				)
 					return refuse(
 						'Of Array, only Array.from({ length }, fn) can be evaluated when compiling.',
@@ -467,7 +563,9 @@ export class Evaluator {
 		const index = (v: unknown): v is number | undefined =>
 			v === undefined || typeof v === 'number'
 		if (name === 'map' && Array.isArray(object) && first instanceof Fn)
-			return object.map((item: unknown, i) => this.#run(first, [item, i]))
+			return object.map((item: unknown, i) =>
+				this.#run(first, [item, i, object]),
+			)
 		if (name === 'join' && Array.isArray(object) && typeof first === 'string') {
 			if (object.every((v) => typeof v === 'string' || typeof v === 'number'))
 				return object.join(first)
@@ -483,26 +581,39 @@ export class Evaluator {
 
 	#run(fn: Fn, args: unknown[]): unknown {
 		const locals = new Map(fn.scope.locals)
-		for (const [i, param] of fn.params.entries()) {
-			if (param.type === 'Identifier') locals.set(param.name, args[i])
-			else if (
-				param.type === 'AssignmentPattern' &&
-				param.left.type === 'Identifier'
-			)
-				locals.set(
-					param.left.name,
-					args[i] ?? this.expression(param.right, fn.scope),
-				)
-			else
-				return refuse('Only plain parameters can be evaluated when compiling.')
-		}
 		const scope: Scope = { ...fn.scope, locals }
+		const params = fn.params.map((param) => {
+			const target = param.type === 'AssignmentPattern' ? param.left : param
+			if (target.type !== 'Identifier')
+				return refuse('Only plain parameters can be evaluated when compiling.')
+			locals.set(target.name, NOT_YET)
+			return {
+				name: target.name,
+				standard: param.type === 'AssignmentPattern' ? param.right : undefined,
+			}
+		})
+		// A default sees the parameters before it and no later one.
+		for (const [i, { name, standard }] of params.entries())
+			locals.set(
+				name,
+				args[i] === undefined && standard
+					? this.expression(standard, scope)
+					: args[i],
+			)
 		if (fn.body.type !== 'BlockStatement')
 			return this.expression(fn.body, scope)
-		for (const statement of fn.body.body) {
+		const { body } = fn.body
+		// A scope of its own: a function in a default does not see the body's names.
+		const own = new Map(locals)
+		const inner: Scope = { ...scope, locals: own }
+		for (const statement of body)
+			if (statement.type === 'VariableDeclaration')
+				for (const d of statement.declarations)
+					for (const name of patternNames(d.id)) own.set(name, NOT_YET)
+		for (const statement of body) {
 			if (statement.type === 'ReturnStatement')
 				return statement.argument
-					? this.expression(statement.argument, scope)
+					? this.expression(statement.argument, inner)
 					: undefined
 			if (
 				statement.type !== 'VariableDeclaration' ||
@@ -514,7 +625,7 @@ export class Evaluator {
 			for (const d of statement.declarations) {
 				if (d.id.type !== 'Identifier' || !d.init)
 					return refuse('Destructuring cannot be evaluated.')
-				locals.set(d.id.name, this.expression(d.init, scope))
+				own.set(d.id.name, this.expression(d.init, inner))
 			}
 		}
 		return undefined
@@ -562,9 +673,9 @@ export class Evaluator {
 			}
 			case 'defineConsts': {
 				const [raw] = args()
-				return isPlain(raw)
-					? raw
-					: refuse('stylex.defineConsts takes an object.')
+				if (!isPlain(raw)) return refuse('stylex.defineConsts takes an object.')
+				// The running program gets a copy too, frozen, so it cannot differ from this one.
+				return declared(raw)
 			}
 			case 'createTheme': {
 				const [base, raw] = args()
@@ -579,11 +690,11 @@ export class Evaluator {
 			case 'defaultMarker':
 				return DEFAULT_MARKER
 			case 'keyframes':
-				return keyframes(args()[0], this.#emit)
+				return keyframes(args()[0], this.#needs.types, this.#emit)
 			case 'positionTry':
-				return positionTry(args()[0], this.#emit)
+				return positionTry(args()[0], this.#needs.types, this.#emit)
 			case 'viewTransitionClass':
-				return viewTransitionClass(args()[0], this.#emit)
+				return viewTransitionClass(args()[0], this.#needs.types, this.#emit)
 			case 'firstThatWorks': {
 				const values = args().map((v) =>
 					typeof v === 'string' || typeof v === 'number'
@@ -593,7 +704,10 @@ export class Evaluator {
 							),
 				)
 				const chosen = firstThatWorks(values)
-				return chosen.length === 1 ? chosen[0] : new Fallbacks(chosen)
+				const [only] = chosen
+				return chosen.length === 1 && !(only instanceof Chain)
+					? only
+					: new Fallbacks(chosen)
 			}
 			case 'props':
 				return refuse('stylex.props() is not a style value.')
@@ -624,7 +738,11 @@ export class Evaluator {
 					key,
 					value.type === 'ArrowFunctionExpression'
 						? this.#dynamic(value, scope)
-						: compileStyle(asStyle(this.expression(value, scope)), this.#emit),
+						: compileStyle(
+								asStyle(this.expression(value, scope)),
+								this.#needs.types,
+								this.#emit,
+							),
 				)
 			})
 		}
@@ -635,6 +753,7 @@ export class Evaluator {
 		fn: Extract<Node, { type: 'ArrowFunctionExpression' }>,
 		scope: Scope,
 	): DynamicStyle {
+		if (fn.async) return refuse('A dynamic style cannot be async.')
 		const params = new Set<string>()
 		for (const param of fn.params) {
 			if (param.type !== 'Identifier')
@@ -649,7 +768,11 @@ export class Evaluator {
 		const expressions: Node[] = []
 		const inner: Scope = { ...scope, unknown: params }
 		const raw = this.#dynamicObject(body, inner, params, expressions)
-		return { style: compileStyle(raw, this.#emit), fn, expressions }
+		return {
+			style: compileStyle(raw, this.#needs.types, this.#emit),
+			fn,
+			expressions,
+		}
 	}
 
 	#dynamicObject(
@@ -679,6 +802,71 @@ export class Evaluator {
 }
 
 const DEFAULT_MARKER = new Marker('x-default-marker')
+
+/** How many arguments a call takes; the build stops at one it would drop. */
+const ARITY: Record<string, number> = {
+	create: 1,
+	defineVars: 1,
+	defineConsts: 1,
+	createTheme: 2,
+	defineMarker: 0,
+	defaultMarker: 0,
+	keyframes: 1,
+	positionTry: 1,
+	viewTransitionClass: 1,
+	'when.ancestor': 2,
+	'when.descendant': 2,
+	'when.anySibling': 2,
+	'when.siblingBefore': 2,
+	'when.siblingAfter': 2,
+}
+
+/** The StyleX function a callee names, unless a local of the same name hides it. */
+function apiOf(callee: Node, scope: Scope): string | undefined {
+	const root = rootName(callee)
+	return root && (scope.locals?.has(root) || scope.unknown?.has(root))
+		? undefined
+		: apiName(scope.module, callee)
+}
+
+/** Another module's object may be changed before this one freezes it, or by a module without StyleX. */
+export function refuseForeign(module: Module, { frozen }: Evaluated): void {
+	for (const { module: from, name } of frozen.values())
+		if (from !== module)
+			refuse(
+				`\`${name}\` of ${from.file} is an object, which code can change. Export it from \`stylex.defineConsts()\`.`,
+			)
+}
+
+const isMutable = (value: unknown): boolean =>
+	(Array.isArray(value) || isPlain(value)) && !isDeclared(value)
+
+const constants = new WeakSet<object>()
+
+/** What `stylex.defineConsts` returned, or a part of it. */
+export const isDeclared = (value: unknown): value is object =>
+	typeof value === 'object' && value !== null && constants.has(value)
+
+function declared<T>(value: T): T
+function declared(value: unknown): unknown {
+	const copy = Array.isArray(value)
+		? value.map(declared)
+		: isPlain(value)
+			? Object.fromEntries(
+					Object.entries(value).map(([key, inner]) => [key, declared(inner)]),
+				)
+			: undefined
+	if (!copy) return value
+	constants.add(copy)
+	return copy
+}
+
+const missingStyle = (key: string): never => {
+	throw new MissingStyle(`These styles do not define \`${key}\`.`)
+}
+
+const safeKey = (key: string): string =>
+	key === '__proto__' ? refuse('`__proto__` is not a key.') : key
 
 const PURE_METHODS = new Set(['join', 'map', 'slice'])
 
@@ -718,7 +906,7 @@ function refuseApi(module: Module, node: Node): void {
 }
 
 /** Whether an expression reads one of `names`. */
-function mentions(node: Node, names: ReadonlySet<string>): boolean {
+export function mentions(node: Node, names: ReadonlySet<string>): boolean {
 	if (node.type === 'Identifier') return names.has(node.name)
 	if (node.type === 'MemberExpression' && !node.computed)
 		return mentions(node.object, names)
@@ -729,43 +917,6 @@ function mentions(node: Node, names: ReadonlySet<string>): boolean {
 		found ||= mentions(child, names)
 	})
 	return found
-}
-
-const mutatedIn = new WeakMap<Module, ReadonlySet<string>>()
-
-/** Whether the module assigns into a constant's value anywhere. */
-function mutates(module: Module, name: string): boolean {
-	let names = mutatedIn.get(module)
-	if (!names) mutatedIn.set(module, (names = mutatedNames(module)))
-	return names.has(name)
-}
-
-function mutatedNames(module: Module): ReadonlySet<string> {
-	const names = new Set<string>()
-	const root = (node: Node): void => {
-		const inner = unwrap(node)
-		if (inner.type === 'MemberExpression') root(inner.object)
-		else if (inner.type === 'Identifier') names.add(inner.name)
-	}
-	const visit = (node: Node): void => {
-		if (node.type === 'AssignmentExpression') {
-			if (node.left.type === 'MemberExpression') root(node.left)
-		} else if (node.type === 'UpdateExpression') {
-			if (node.argument.type === 'MemberExpression') root(node.argument)
-		} else if (
-			node.type === 'CallExpression' &&
-			node.callee.type === 'MemberExpression' &&
-			node.callee.object.type === 'Identifier' &&
-			node.callee.object.name === 'Object' &&
-			node.callee.property.type === 'Identifier' &&
-			node.callee.property.name === 'assign'
-		) {
-			if (node.arguments[0]) root(node.arguments[0])
-		}
-		eachChild(node, visit)
-	}
-	visit(module.program)
-	return names
 }
 
 export function isPlain(value: unknown): value is Record<string, unknown> {

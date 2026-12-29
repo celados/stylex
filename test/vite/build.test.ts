@@ -104,6 +104,80 @@ describe('a build', () => {
 		await page.close()
 	})
 
+	test('runs a module only a style reads, and has the variables it declares', async () => {
+		const page = await open(
+			await bundle({
+				'main.ts': `${SHEET}import { tone } from './tone.ts'\n${S}const s = stylex.create({ a: { color: tone } })\n${put('a', 's.a')}`,
+				'tone.ts': `${S}Object.assign(window, { ran: true })\nexport const vars = stylex.defineVars({ '--tone': 'red' })\nexport const tone = 'var(--tone, green)'`,
+			}),
+		)
+		expect(await css(page, 'a', 'color')).toBe('rgb(255, 0, 0)')
+		expect(await page.evaluate('window.ran')).toBe(true)
+		await page.close()
+	})
+
+	// Astra 2.1: the unit of a number hung on what had been compiled before, even by another app.
+	test('gives a variable its unit however often it runs, or refuses', async () => {
+		const files = (key: string): Files => ({
+			'main.ts': `${SHEET}import { v } from './vars.ts'\n${S}const s = stylex.create({ a: { [${key}]: 20, width: 'var(--size)' } })\nexport { v }\n${put('a', 's.a')}`,
+			'vars.ts': `${S}export const v = stylex.defineVars({ '--size': stylex.types.length(5) })`,
+		})
+		for (let round = 0; round < 2; round++) {
+			const page = await open(await bundle(files(`v['--size']`)))
+			expect(await css(page, 'a', 'width')).toBe('20px')
+			await page.close()
+			expect(await failure(bundle(files(`'--size'`)))).toContain('its group')
+		}
+	})
+
+	test('reads a constant afresh in every pass of a watching build', async () => {
+		await using app = await project({
+			'tone.ts': `export const tone = 'red'`,
+			'main.ts': `${SHEET}import { tone } from './tone.ts'\n${S}const s = stylex.create({ a: { color: tone } })\n${put('a', 's.a')}`,
+		})
+		const passes: string[] = []
+		const config = app.config()
+		const watcher = await build({
+			...config,
+			plugins: [
+				...(config.plugins ?? []),
+				{
+					name: 'passes',
+					generateBundle: {
+						order: 'post',
+						handler: (_, output) => {
+							passes.push(sheets(Object.values(output)).map(body).join(''))
+						},
+					},
+				},
+			],
+			build: { watch: {}, write: false },
+		})
+		if (!('on' in watcher)) throw new Error('not watching')
+		try {
+			for (const [i, tone] of ['red', 'teal'].entries()) {
+				if (i > 0)
+					await app.write({ 'tone.ts': `export const tone = '${tone}'` })
+				for (let n = 0; n < 200 && passes.length <= i; n++) await Bun.sleep(50)
+				expect(passes.at(-1)).toContain(`color:${tone}`)
+				await Bun.sleep(300)
+			}
+		} finally {
+			await watcher.close()
+		}
+	}, 30_000)
+
+	test('runs no module only a type comes from', async () => {
+		const files: Files = {
+			'theme.ts': `${S}export type Color = string\nexport const color = 'x'\nexport const v = stylex.defineVars({ '--tone': 'red' })\nObject.assign(window, { extra: true })`,
+			'main.ts': `import { Color, color } from './theme.ts'\n${SHEET}${S}const s = stylex.create({ a: { color: 'var(--tone, green)' as Color } })\n${put('a', 's.a')}`,
+		}
+		const page = await open(await bundle(files))
+		expect(await css(page, 'a', 'color')).toBe('rgb(0, 128, 0)')
+		expect(await page.evaluate(() => 'extra' in window)).toBe(false)
+		await page.close()
+	})
+
 	test('names the sheet by its content', async () => {
 		const name = async (color: string) => {
 			const output = await bundle({
@@ -180,13 +254,27 @@ describe('a build stops', () => {
 
 describe('a server build', () => {
 	const CARD = `${S}export const s = stylex.create({ card: { color: 'red', width: 80 } })\nexport const card = stylex.props(s.card)`
-	const both = async (files: Files) => {
+	const both = async (
+		files: Files,
+		order: readonly ('client' | 'ssr')[] = ['client', 'ssr'],
+		client = 'client',
+	) => {
 		await using app = await project(files)
+		return await rounds(app, order, client)
+	}
+	const rounds = async (
+		app: Awaited<ReturnType<typeof project>>,
+		order: readonly ('client' | 'ssr')[],
+		client = 'client',
+		between?: () => Promise<void>,
+	) => {
 		const builder = await createBuilder({
 			...app.config(),
 			builder: {},
+			ssr: { noExternal: true },
 			environments: {
-				client: {
+				[client]: {
+					consumer: 'client',
 					build: {
 						write: false,
 						rollupOptions: { input: `${app.root}/client.ts` },
@@ -209,7 +297,12 @@ describe('a server build', () => {
 			if (!first || !('output' in first)) throw new Error('no output')
 			return first.output
 		}
-		return { client: await run('client'), ssr: await run('ssr') }
+		const out: Record<string, readonly Asset[]> = {}
+		for (const name of order) {
+			if (out[order[0] ?? '']) await between?.()
+			out[name] = await run(name === 'client' ? client : name)
+		}
+		return { client: out['client'] ?? [], ssr: out['ssr'] ?? [] }
 	}
 
 	// Astra 2.3: the same class names on both sides, bound to different rules.
@@ -231,14 +324,93 @@ describe('a server build', () => {
 			expect(sheet).toContain(`.${name}{`)
 	})
 
-	test('stops when the client never saw the styles it renders', async () => {
+	for (const order of [
+		['client', 'ssr'],
+		['ssr', 'client'],
+	] as const)
+		test(`stops when the client never saw the styles it renders (${order.join(' first, then ')})`, async () => {
+			const text = await failure(
+				both(
+					{
+						'card.ts': CARD,
+						'client.ts': `${SHEET}console.log('no card here')`,
+						'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+					},
+					order,
+				),
+			)
+			expect(text).toContain('Only the server renders these modules')
+		})
+
+	test('stops for a client environment of another name too', async () => {
+		const files = {
+			'card.ts': CARD,
+			'client.ts': `${SHEET}console.log('no card here')`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		}
+		for (const order of [
+			['client', 'ssr'],
+			['ssr', 'client'],
+		] as const)
+			expect(await failure(both(files, order, 'web'))).toContain(
+				'Only the server renders these modules',
+			)
+	})
+
+	test('is not compared with what the client was before an edit', async () => {
+		await using app = await project({
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		})
+		await rounds(app, ['client', 'ssr'])
+		await app.write({ 'card.ts': CARD.replace('red', 'blue') })
+		const { client } = await rounds(app, ['client', 'ssr'])
+		expect(sheets(client).map(body).join('')).toMatch(/color:(?:blue|#00f)/)
+	})
+
+	test('stops when a file changed after the client was built', async () => {
+		await using app = await project({
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		})
+		const change = () => app.write({ 'card.ts': CARD.replace('red', 'blue') })
+		expect(
+			await failure(rounds(app, ['client', 'ssr'], 'client', change)),
+		).toContain('Only the server renders')
+	})
+
+	test('is not covered by an environment an earlier configuration had', async () => {
+		await using app = await project({
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		})
+		await rounds(app, ['client'], 'web')
+		await app.write({ 'client.ts': `${SHEET}console.log('no card here')` })
+		expect(await failure(rounds(app, ['client', 'ssr']))).toContain(
+			'Only the server renders',
+		)
+	})
+
+	// A package can be another module on the server, and the constant with it.
+	test('stops when a variable has another value there', async () => {
+		const card = `import { tone } from 'palette'\n${S}export const vars = stylex.defineVars({ ink: tone })\nconst s = stylex.create({ a: { color: vars.ink } })\nexport const card = stylex.props(s.a)`
 		const text = await failure(
 			both({
-				'card.ts': CARD,
-				'client.ts': `${SHEET}console.log('no card here')`,
+				'node_modules/palette/package.json': JSON.stringify({
+					name: 'palette',
+					type: 'module',
+					exports: { browser: './client.js', default: './server.js' },
+				}),
+				'node_modules/palette/client.js': `export const tone = 'red'`,
+				'node_modules/palette/server.js': `export const tone = 'blue'`,
+				'card.ts': card,
+				'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
 				'server.ts': `import { card } from './card.ts'\nexport { card }`,
 			}),
 		)
-		expect(text).toContain('Only the server renders these modules')
+		expect(text).toContain('different styles')
 	})
 })

@@ -216,3 +216,115 @@ test('after every edit the page shows what a fresh start would', async () => {
 		await server.close()
 	}
 }, 100_000)
+
+// Invalidating the sheet used to reach the modules that import it, and from there, round the
+// cycle, whatever was being compiled: the first page never loaded.
+test('a module that imports the entry back is neither lost nor left behind', async () => {
+	const tone = APP['tone.stylex.ts'] ?? ''
+	await using app = await project({
+		...APP,
+		'tone.stylex.ts': `import './main.ts'\n${tone}`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const color = (want: string) =>
+		page.waitForFunction(
+			(expected) => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === expected
+			},
+			want,
+			{ timeout: 5000 },
+		)
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await color('rgb(255, 0, 0)')
+		// Vite itself reloads nothing when a cycle through the entry changes.
+		for (const [files, want] of [
+			[{ 'tone.stylex.ts': tone }, 'rgb(255, 0, 0)'],
+			[{ 'tone.stylex.ts': `import './main.ts'\n${tone}` }, 'rgb(255, 0, 0)'],
+			[{ 'main.ts': MAIN('') }, 'rgb(0, 128, 0)'],
+		] as const) {
+			await app.write(files)
+			await Bun.sleep(200)
+			await page.reload()
+			await color(want)
+		}
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 60_000)
+
+test('a page whose entry changes keeps nothing of the old one', async () => {
+	await using app = await project({ ...APP, 'next.ts': MAIN('') })
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('#card').waitFor({ state: 'attached' })
+		expect((await look(page)).color).toBe('rgb(255, 0, 0)')
+		const html = await Bun.file(`${app.root}/index.html`).text()
+		await app.write({ 'index.html': html.replace('/main.ts', '/next.ts') })
+		await page.waitForFunction(
+			() => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === 'rgb(0, 128, 0)'
+			},
+			undefined,
+			{ timeout: 5000 },
+		)
+		await page.reload()
+		await page.locator('#card').waitFor({ state: 'attached' })
+		await Bun.sleep(300)
+		expect((await look(page)).color).toBe('rgb(0, 128, 0)')
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 30_000)
+
+// Nothing in the module graph says which of a cycle's modules the page starts from.
+test('a page whose entry is in a cycle keeps its sheet when its HTML changes', async () => {
+	await using app = await project({
+		...APP,
+		'tone.stylex.ts': `import './main.ts'\n${APP['tone.stylex.ts']}`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const red = () =>
+		page.waitForFunction(
+			() => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === 'rgb(255, 0, 0)'
+			},
+			undefined,
+			{ timeout: 5000 },
+		)
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await red()
+		const html = await Bun.file(`${app.root}/index.html`).text()
+		await app.write({ 'index.html': `${html}<!-- edited -->` })
+		await Bun.sleep(500)
+		await red()
+		await page.reload()
+		await Bun.sleep(300)
+		await red()
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 30_000)

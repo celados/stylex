@@ -17,14 +17,22 @@ export type Program = {
 	theme: string
 }
 
+const RELATIONS: Record<string, string> = {
+	parent: 'ancestor',
+	before: 'siblingBefore',
+	after: 'siblingAfter',
+	beside: 'anySibling',
+	child: 'descendant',
+}
+
 /** Writes the cases as the module an author would write. */
 function source(cases: readonly Case[], vars: Vars): string {
 	const condition = (at: string): string => {
-		const around = /^(parent|sibling)(:.+)$/.exec(at)
-		if (!around) return JSON.stringify(at)
-		return around[1] === 'parent'
-			? `[stylex.when.ancestor(${JSON.stringify(around[2])})]`
-			: `[stylex.when.siblingBefore(${JSON.stringify(around[2])}, near)]`
+		const [, place = '', state] = /^([a-z]+)(:.+)$/.exec(at) ?? []
+		const relation = RELATIONS[place]
+		return relation
+			? `[stylex.when.${relation}(${JSON.stringify(state)}${place === 'parent' ? '' : ', near'})]`
+			: JSON.stringify(at)
 	}
 	const leaf = (value: string | number): string =>
 		typeof value === 'number' || !value.includes('$')
@@ -70,8 +78,12 @@ function source(cases: readonly Case[], vars: Vars): string {
 		lines.push(`const s${i} = stylex.create({`)
 		for (const [j, style] of styles.entries()) {
 			const args: string[] = []
-			const body = Object.entries(style).map(([key, value]) => {
-				if (!dynamic[j]?.includes(key))
+			const member = (key: string, value: Value, block = ''): string => {
+				if (key.startsWith('::') && typeof value === 'object' && value)
+					return `${JSON.stringify(key)}: { ${Object.entries(value)
+						.map(([k, v]) => member(k, v, `${key} `))
+						.join(', ')} }`
+				if (!dynamic[j]?.includes(block + key))
 					return `${JSON.stringify(key)}: ${print(value)}`
 				// Every leaf of a dynamic key arrives as an argument.
 				const lift = (inner: Value): string => {
@@ -83,7 +95,8 @@ function source(cases: readonly Case[], vars: Vars): string {
 					return `a${args.length - 1}`
 				}
 				return `${JSON.stringify(key)}: ${lift(value)}`
-			})
+			}
+			const body = Object.entries(style).map(([k, v]) => member(k, v))
 			const params = args.map((_, n) => `a${n}`).join(', ')
 			lines.push(
 				`  k${j}: ${args.length ? `(${params}) => ` : ''}(${`{ ${body.join(', ')} }`}),`,
@@ -122,15 +135,16 @@ export function run(code: string): Record<string, unknown> {
 	const names = [...code.matchAll(/^\s*export const (\w+)/gm)].map((m) => m[1])
 	const body = code
 		.replace(
-			/import \{ (\w+) \} from "@stylexjs\/stylex";/,
-			'const { $1 } = stylex;',
+			/import \{ (\w+)(?: as (\w+))? \} from "@stylexjs\/stylex";/,
+			(_, name: string, local = name) =>
+				`const { ${name}: ${local} } = stylex;`,
 		)
 		.replace(/import \* as stylex from '@stylexjs\/stylex'/, '')
 		.replace(/^\s*export /gm, '')
 	// oxlint-disable-next-line typescript/no-implied-eval, typescript/no-unsafe-type-assertion -- the test runs the module it just compiled
 	const module = new Function(
 		'stylex',
-		`${body}\nreturn { ${names.join(', ')} }`,
+		`'use strict';${body}\nreturn { ${names.join(', ')} }`,
 	) as (stylex: typeof runtime) => Record<string, unknown>
 	return module(runtime)
 }

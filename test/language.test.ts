@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { renderSheet } from '../src/compiler.ts'
+import { Compiler, renderSheet } from '../src/compiler.ts'
 import { compile, run } from './oracle/program.ts'
 
 const S = `import * as stylex from '@stylexjs/stylex'\n`
@@ -82,7 +82,85 @@ describe('refuses', () => {
 		[
 			'an object that is mutated',
 			`const c = { a: 'red' }\nc.a = 'blue'\n${style('color: c.a')}`,
-			'c',
+			'This changes `c`',
+		],
+		[
+			'a function that is replaced',
+			`function f() { return 'red' }\nf = () => 'blue'\n${style('color: f()')}`,
+			'is changed',
+		],
+		[
+			'a constant read before it is declared, inside a function',
+			`const f = () => { const a = b; const b = 'red'; return a }\n${style('color: f()')}`,
+			'before it is declared',
+		],
+		[
+			'an argument no function reads',
+			`export const s = stylex.create({ a: {} }, console.log(1))`,
+			'takes 1 argument',
+		],
+		[
+			'styles made in a block',
+			`let s\nif (true) { s = stylex.create({ a: { color: 'red' } }) }`,
+			'top level',
+		],
+		[
+			'a style that is not there',
+			`const s = stylex.create({ a: {} })\nexport const p = stylex.props(s.b)`,
+			'do not define `b`',
+		],
+		[
+			'a style that is not there, under a condition',
+			`const s = stylex.create({ a: {} })\nexport const p = (on) => stylex.props(on && s.b)`,
+			'do not define `b`',
+		],
+		[
+			'`!important` without a space',
+			style(`padding: '8px!important'`),
+			'!important',
+		],
+		[
+			'`!important` in a variable',
+			`export const v = stylex.defineVars({ a: 'red !important' })`,
+			'!important',
+		],
+		['a misspelt state', style(`color: { ':hoover': 'red' }`), ':hoover'],
+		[
+			'a misspelt pseudo-element',
+			style(`'::befor': { color: 'red' }`),
+			'::befor',
+		],
+		[
+			'a pseudo-element in a pseudo-class',
+			style(`color: { ':not(::before)': 'red' }`),
+			'cannot be inside',
+		],
+		[
+			'`:has()` in `:has()`',
+			style(`color: { [stylex.when.descendant(':has(em)')]: 'red' }`),
+			':has()',
+		],
+		[
+			'an old name whose keywords differ',
+			style(`pageBreakAfter: 'always'`),
+			'breakAfter',
+		],
+		[
+			'a fallback a variable hides',
+			style(
+				`color: stylex.firstThatWorks('var(--a)', 'no-such-color', 'blue')`,
+			),
+			'never used',
+		],
+		[
+			'a fallback behind a computed variable',
+			style(`width: stylex.firstThatWorks('calc(var(--a) * 2)', '20px')`),
+			'Put the fallback inside',
+		],
+		[
+			'a number its type cannot be',
+			`export const v = stylex.defineVars({ a: stylex.types.angle(3) })`,
+			'needs its unit',
 		],
 		[
 			'a value only the browser knows',
@@ -104,6 +182,72 @@ describe('refuses', () => {
 			`export const v = stylex.defineVars({ a: { '@media print': '1px' } })`,
 			'default',
 		],
+		[
+			'a misspelt property that is only unset',
+			style(`colour: null`),
+			'Unknown CSS property',
+		],
+		[
+			'a refused shorthand that is only unset',
+			style(`border: null`),
+			'borderWidth',
+		],
+		[
+			'`!important` in two parts',
+			style(`padding: '8px! important'`),
+			'!important',
+		],
+		['a comment', style(`color: 'red /* later'`), 'comment'],
+		['a value that escapes its end', style(`color: 'red\\\\'`), 'backslash'],
+		[
+			'no fallback at all',
+			style(`color: stylex.firstThatWorks()`),
+			'at least one',
+		],
+		...[
+			':not(:hovre)',
+			':has(:hovre)',
+			':is(main > :hovre)',
+			':nth-child(1 of :hovre)',
+			':hover(a)',
+			':nth-child',
+			':is(a,)',
+			':hover()',
+		].map((at): [string, string, string] => [
+			`\`${at}\``,
+			style(`color: { default: 'red', '${at}': 'blue' }`),
+			'`',
+		]),
+		[
+			'an at-rule that ends early',
+			style(`color: { default: 'red', '@media (width > 1px){}': 'blue' }`),
+			'Unexpected',
+		],
+		[
+			'a theme of another type',
+			`const v = stylex.defineVars({ a: stylex.types.length(5) })\nexport const t = stylex.createTheme(v, { a: stylex.types.number(20) })`,
+			'<length>',
+		],
+		...[`'20'`, `'50%'`, `'3deg'`].map((value): [string, string, string] => [
+			`a theme of another type: ${value}`,
+			`const v = stylex.defineVars({ a: stylex.types.length(5) })\nexport const t = stylex.createTheme(v, { a: ${value} })`,
+			'<length>',
+		]),
+		[
+			'a fraction for a whole number',
+			`const v = stylex.defineVars({ n: stylex.types.integer(7) })\n${style('[v.n]: 1.5')}`,
+			'not an integer',
+		],
+		...[
+			`const key = 'missing'\nexport const p = stylex.props(s[key])`,
+			`export const p = stylex.props(s['miss' + 'ing'])`,
+			`const last = s.missing\nexport const p = stylex.props(last)`,
+			`const last = s.missing\nexport const p = (on) => stylex.props(on && last)`,
+		].map((code): [string, string, string] => [
+			`a missing style: ${code}`,
+			`const s = stylex.create({ a: {} })\n${code}`,
+			'do not define `missing`',
+		]),
 	]
 	for (const [what, code, says] of cases)
 		test(what, async () => expect(await refuse(code)).toContain(says))
@@ -119,8 +263,72 @@ test('an error points at the authored code', async () => {
 	})
 })
 
+// No analysis finds every way to change an object, and one that is missed is a silently wrong
+// style. So the object is frozen where it is declared, and the engine finds them.
+describe('a constant a style reads', () => {
+	const paint = async (code: string) => {
+		const out = await compile(
+			`${S}const p = { color: 'red', more: { size: 3 } }\n${style('color: p.color, width: p.more.size')}\nexport const read = () => p.color\nexport const change = () => { ${code} }`,
+		)
+		const { change, read } = run(out.code)
+		if (typeof change !== 'function' || typeof read !== 'function')
+			throw new Error('nothing to call')
+		expect(change).toThrow()
+		expect(read()).toBe('red')
+	}
+	for (const code of [
+		`p.color = 'blue'`,
+		`;[p.color] = ['blue']`,
+		`({ color: p.color } = { color: 'blue' })`,
+		`p.more.size = 4`,
+		`const box = { p, get token() { return this.p } }; box.token.color = 'blue'`,
+		`const tag = (_, x) => { x.color = 'blue' }; tag\`x\${p}\``,
+		`JSON.stringify(p, (k, v) => { if (!k) v.color = 'blue'; return v })`,
+		`for (const one of new Set([p])) one.color = 'blue'`,
+		`Object.defineProperty(p, 'color', { get: () => 'blue' })`,
+		`delete p.color`,
+	])
+		test(`cannot be changed by \`${code}\``, () => paint(code))
+
+	test('may be copied, and handed to anyone', async () => {
+		const { code } = await compile(
+			`${S}const p = { color: 'red' }\n${style('color: p.color')}
+			const copy = { ...p }
+			copy.color = 'blue'
+			export const result = [p, copy, Object.values(p).sort()]`,
+		)
+		expect(run(code)['result']).toEqual([
+			{ color: 'red' },
+			{ color: 'blue' },
+			['red'],
+		])
+	})
+	test('leaves the ones no style reads alone', async () => {
+		const { code } = await compile(
+			`${S}const p = { color: 'red' }\nconst state = { open: false }\n${style('color: p.color')}\nstate.open = true\nexport const result = state.open`,
+		)
+		expect(run(code)['result']).toBe(true)
+	})
+	test('that is declared one is a frozen copy', async () => {
+		const { code } =
+			await compile(`${S}const q = { x: [1] }\nconst c = stylex.defineConsts({ q })
+			export const result = [c.q === q, c.q.x, () => { ((all) => { all.q.x[0] = 2 })(c) }]
+		`)
+		const [same, x, change] = Object.values(Object(run(code)['result']))
+		expect([same, x]).toEqual([false, [1]])
+		expect(change).toThrow()
+	})
+})
+
 // Astra 5: splitting a call into its classes and its variables evaluated its arguments twice.
 describe('a dynamic style', () => {
+	test('may have the name of an array method', async () => {
+		const { rules } = await compile(
+			`${S}const s = stylex.create({ fill: (c) => ({ color: c }), a: { margin: 3 } })\nexport const p = stylex.props(s.a, s.fill('red'))`,
+		)
+		expect(rules).toHaveLength(3)
+	})
+
 	const RUN = `const s = stylex.create({
 		sized: (w, h) => ({ width: w, minWidth: w, height: h * 2 }),
 		plain: { color: 'red' },
@@ -164,7 +372,49 @@ describe('a dynamic style', () => {
 		})
 	})
 
-	test('leaves a property unset for null and undefined', async () => {
+	test('is not confused by a parameter with the helper’s name', async () => {
+		const { code } =
+			await compile(`${S}const s = stylex.create({ a: (__stylexDynamic) => ({ width: __stylexDynamic(12) }) })
+			export const result = stylex.props(s.a((n) => n + 1)).style
+		`)
+		expect(run(code)['result']).toEqual({ '--x-width': '13px' })
+	})
+
+	test('refuses at run time what a variable cannot carry', async () => {
+		const { code } =
+			await compile(`${S}const s = stylex.create({ a: (c) => ({ color: c }) })
+			export const paint = (c) => stylex.props(s.a(c))
+		`)
+		const { paint } = run(code)
+		const call = (value: unknown) => () =>
+			typeof paint === 'function' ? paint(value) : undefined
+		expect(call('blue')).not.toThrow()
+		expect(call('inherit')).toThrow('run-time value')
+		expect(call(3)).toThrow('not CSS')
+		expect(call(Number.NaN)).toThrow('not CSS')
+	})
+
+	test('gives a number the unit of the variable it sets', async () => {
+		const { code } =
+			await compile(`${S}const v = stylex.defineVars({ w: stylex.types.length(5), n: 1, i: stylex.types.integer(7), p: stylex.types.percentage(0.1) })
+			const s = stylex.create({ a: (x) => ({ [v.w]: x, [v.n]: x, [v.i]: x, [v.p]: x }) })
+			export const result = Object.values(stylex.props(s.a(20)).style)
+			export const half = () => stylex.props(s.a(0.5))
+		`)
+		const { half, result } = run(code)
+		expect(result).toEqual(['20px', '20', '20', '2000%'])
+		expect(half).toThrow('not CSS')
+	})
+
+	test('takes back a property for null and undefined, as a static null does', async () => {
+		const { code } =
+			await compile(`${S}const s = stylex.create({ blue: { color: 'blue' }, none: { color: null }, given: (c) => ({ color: c }) })
+			export const result = [s.none, s.given(null), s.given(undefined)].map((last) => stylex.props(s.blue, last))
+		`)
+		expect(run(code)['result']).toEqual([{}, {}, {}])
+	})
+
+	test('declares nothing for null and undefined', async () => {
 		const { code } = await compile(`${S}${RUN}
 			export const result = [stylex.props(s.sized(null, 1)).style, stylex.props(s.sized(undefined, 1)).style]
 		`)
@@ -172,6 +422,65 @@ describe('a dynamic style', () => {
 			{ '--x-height': '2px' },
 			{ '--x-height': '2px' },
 		])
+	})
+})
+
+// A constant compiled into a style leaves its import unused, and TypeScript drops those.
+test('keeps the import whose constant it compiled in, in its place', async () => {
+	const { code } = await compile(
+		`import { a } from './nothing.ts'\n${S}const f = (a) => a\nexport const s = stylex.create({ x: { color: 'red' } })`,
+	)
+	expect(code).not.toContain('import "./nothing.ts"')
+	const compiler = new Compiler()
+	const directory = import.meta.dirname
+	const out = await compiler.transform(
+		`${directory}/main.ts`,
+		`import './first.ts'\nimport { KEYS, NAMES } from './constants.js'\nimport './last.ts'\n${S}export const s = stylex.create({ x: { color: KEYS.ink } })`,
+		(specifier) => Promise.resolve(`${directory}/fixtures/${specifier}`),
+	)
+	expect(out?.code).toMatch(
+		/first\.ts'\nimport \{ KEYS, NAMES \} from '\.\/constants\.js';import "\.\/constants\.js";\nimport '\.\/last/,
+	)
+	expect(out?.rules[0]?.css).toContain('color:teal')
+})
+
+describe('an import', () => {
+	const from = (files: Record<string, string>, main: string) => {
+		const compiler = new Compiler()
+		return compiler
+			.transform(
+				`${import.meta.dirname}/fixtures/main.ts`,
+				`${S}${main}\nexport const s = stylex.create({ x: { color: tone } })`,
+				(specifier) =>
+					Promise.resolve(
+						`${import.meta.dirname}/fixtures/${files[specifier] ?? specifier}`,
+					),
+			)
+			.then(
+				(out) => out?.rules.map((rule) => rule.css).join('') ?? '',
+				(error: unknown) => String(error),
+			)
+	}
+	test('of text is not the module of that name', async () => {
+		expect(await from({}, `import tone from './constants.js?raw'`)).toContain(
+			'not a module',
+		)
+		expect(
+			await from({ dep: 'red.ts?v=12ab' }, `import { tone } from 'dep'`),
+		).toContain('color:red')
+	})
+	test('of a name two modules export is refused, one through two ways is not', async () => {
+		expect(await from({}, `import { tone } from './clash.ts'`)).toContain(
+			'two different exports',
+		)
+		expect(await from({}, `import { tone } from './twice.ts'`)).toContain(
+			'color:red',
+		)
+	})
+	test('of an object another module can change is refused', async () => {
+		expect(
+			await from({}, `import { KEYS } from './keys.ts'\nconst tone = KEYS.ink`),
+		).toContain('stylex.defineConsts()')
 	})
 })
 
@@ -211,6 +520,95 @@ test('a class name depends on what the rule says and on nothing else', async () 
 		),
 	])
 	expect(one.split('\n').sort()).toEqual(two.split('\n').sort())
+})
+
+test('the last fallback of a variable is written as its property takes it', async () => {
+	const text = await css(`export const s = stylex.create({
+		a: { '::before': { content: stylex.firstThatWorks('var(--label)', 'hello') } },
+		b: { transitionProperty: stylex.firstThatWorks('var(--p)', 'backgroundColor') },
+		c: { width: stylex.firstThatWorks('min-content', 'var(--w)', 8) },
+	})`)
+	expect(text).toContain('content:var(--label, "hello")')
+	expect(text).toContain('transition-property:var(--p, background-color)')
+	expect(text).toContain('width:var(--w, 8px);width:min-content')
+})
+
+test('a registered variable named by itself takes only what its type can be', async () => {
+	const sheet = async (code: string) => {
+		const { rules } = await compile(
+			`${S}export const v = stylex.defineVars({ '--size': stylex.types.length(5) })\n${code}`,
+		)
+		return renderSheet(rules)
+	}
+	for (const value of [
+		`20`,
+		`'50%'`,
+		`'var(--unset, 20)'`,
+		`stylex.firstThatWorks('var(--unset)', 20)`,
+		`stylex.firstThatWorks(20, '15px')`,
+	])
+		await expect(sheet(style(`'--size': ${value}`))).rejects.toThrow(
+			'its group',
+		)
+	await expect(
+		sheet(`export const w = stylex.defineVars({ '--size': 20 })`),
+	).rejects.toThrow('its group')
+	expect(await sheet(style(`'--size': '20px'`))).toContain('--size:20px')
+	expect(
+		await sheet(
+			style(`[v['--size']]: stylex.firstThatWorks('var(--unset)', 20)`),
+		),
+	).toContain('--size:var(--unset, 20px)')
+})
+
+test('a variable may fall back to another one', async () => {
+	expect(
+		await css(`export const v = stylex.defineVars({
+			a: stylex.firstThatWorks('var(--b)', 'red'),
+			w: stylex.types.length(5),
+		})
+		export const t = stylex.createTheme(v, { w: stylex.firstThatWorks('var(--c)', 20) })`),
+	).toMatch(/var\(--b, red\)[^]*var\(--c, 20px\)/)
+})
+
+describe('a condition', () => {
+	const winner = async (first: string, second: string) => {
+		const { rules } = await compile(
+			`${S}${style(`color: { ${first}: 'red', ${second}: 'blue' }`)}`,
+		)
+		const last = rules.toSorted((a, b) => a.priority - b.priority).at(-1)
+		return last?.css.includes('blue') ? 'second' : 'first'
+	}
+	test('of the surroundings weighs the same however it is spaced', async () => {
+		for (const state of [':is([data-a], [data-b])', ':is([data-a],  [data-b])'])
+			expect(
+				await winner(
+					`[stylex.when.ancestor('${state}')]`,
+					`'@supports (display: grid)'`,
+				),
+			).toBe('second')
+	})
+	test('of an attribute loses to a later one that can hold with it', async () => {
+		for (const [a, b] of [
+			[`'[data-state=open]'`, `'[data-state=open i]'`],
+			[`'[data-state=open ]'`, `'[data-state=open]'`],
+			[`'[data-state="open"]'`, `'[data-state=open]'`],
+		] as const)
+			expect(await winner(a, b)).toBe('second')
+	})
+	test('reads an escaped name as one name', async () => {
+		expect(await winner(`':first-child'`, `':is(.\\\\32 xl:hover)'`)).toBe(
+			'second',
+		)
+		expect(await winner(`':is(.\\\\32 xl:hover)'`, `':first-child'`)).toBe(
+			'first',
+		)
+	})
+	test('may name a class after a state inside `:is()`', async () => {
+		expect(
+			await css(style(`color: { ':is(div:hover.card)': 'red' }`)),
+		).toContain(':where(:is(div:hover.card))')
+	})
 })
 
 describe('a conditional variable', () => {
