@@ -7,7 +7,11 @@ export type Choice = readonly [property: string, classes: readonly string[]]
  * as source text, so it uses nothing from outside itself.
  */
 export function watchResults(choices: readonly Choice[]): void {
-	type Known = { property: Map<string, string>; lists: Map<string, string[][]> }
+	type Known = {
+		property: Map<string, string>
+		lists: Map<string, string[][]>
+		recheck?: () => void
+	}
 	const page: typeof globalThis & { __stylexResults?: Known } = globalThis
 	if (typeof document === 'undefined') return
 	const isFirst = page.__stylexResults === undefined
@@ -22,7 +26,11 @@ export function watchResults(choices: readonly Choice[]): void {
 		if (lists) lists.push([...classes])
 		else known.lists.set(property, [[...classes]])
 	}
-	if (!isFirst) return
+	if (!isFirst) {
+		// What was on the page before the sheet knew its classes.
+		known.recheck?.()
+		return
+	}
 
 	const told = new Set<string>()
 	const check = (element: Element): void => {
@@ -52,7 +60,8 @@ export function watchResults(choices: readonly Choice[]): void {
 	const flush = (): void => {
 		const batch = [...waiting]
 		waiting.clear()
-		for (const element of batch) if (element.isConnected) check(element)
+		// Also one that is gone by now: a popup may be open for less than the delay.
+		for (const element of batch) check(element)
 	}
 	const add = (root: Element): void => {
 		if (waiting.size === 0) setTimeout(flush, 100)
@@ -70,5 +79,6 @@ export function watchResults(choices: readonly Choice[]): void {
 		childList: true,
 		attributeFilter: ['class'],
 	})
-	add(document.documentElement)
+	known.recheck = () => add(document.documentElement)
+	known.recheck()
 }
