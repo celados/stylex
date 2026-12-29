@@ -2,6 +2,7 @@ import type { Node } from 'oxc-parser'
 
 import MagicString, { type SourceMap } from 'magic-string'
 
+import type { Choice } from '../results.ts'
 import type { Rule } from './rule.ts'
 
 import { merge } from '../merge.ts'
@@ -32,6 +33,8 @@ export type Transformed = {
 	map: SourceMap
 	/** Everything the module's styles need, its own rules and those of what it refers to. */
 	rules: Rule[]
+	/** What each style the module defines gives each property. */
+	choices: Choice[]
 	/** Files whose content went into the result, besides the module itself. */
 	files: string[]
 }
@@ -64,6 +67,7 @@ export function transformModule(
 	const code = new MagicString(module.code)
 	const rules = new Map<string, Rule>()
 	const files = new Set<string>()
+	const choices: Choice[] = []
 	const frozen = new Map<string, Constant>()
 	const take = (found: Evaluated): unknown => {
 		refuseForeign(module, found)
@@ -103,6 +107,7 @@ export function transformModule(
 							evaluator.expression(call, { module, locals: undefined }),
 						),
 			)
+			if (value instanceof Styles) choices.push(...choicesOf(value))
 			code.overwrite(call.start, call.end, literal(module, value, helper))
 			compiled.push(site)
 		})
@@ -134,8 +139,16 @@ export function transformModule(
 			includeContent: true,
 		}),
 		rules: [...rules.values()],
+		choices,
 		files: [...files],
 	}
+}
+
+function* choicesOf(styles: Styles): Generator<Choice> {
+	for (const entry of styles.entries.values())
+		for (const [property, atoms] of 'style' in entry ? entry.style : entry)
+			if (atoms.length > 0)
+				yield [property, atoms.map(({ className }) => className)]
 }
 
 /** Whether evaluating the node runs a function of the program's. */

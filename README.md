@@ -52,6 +52,8 @@ Packages that depend on `@stylexjs/stylex` are compiled with the app, without co
 - **The build checks its own output**: every class and variable the JavaScript names is in the
   sheet its page loads, and a server renders nothing the client's sheet lacks.
 - **The dev server** after a series of edits shows what a fresh start would.
+- **The page of the dev server** reports elements with two `props()` results that set one property,
+  the one mistake no compiler sees.
 
 This covers Chromium. Other engines have not been compared.
 

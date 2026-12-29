@@ -19,6 +19,7 @@ import {
 } from './compiler.ts'
 import { hash } from './compiler/hash.ts'
 import { stylexPackages } from './packages.ts'
+import { type Choice, watchResults } from './results.ts'
 
 export type StylexOptions = {
 	/** Cascade layers around StyleX's own. */
@@ -33,6 +34,7 @@ export type StylexOptions = {
 type Entry = {
 	code: string
 	rules: Rule[]
+	choices: readonly Choice[]
 	files: ReadonlySet<string>
 	/** When building: the state of those files, and of the module's own, it was compiled from. */
 	stamps: ReadonlyMap<string, string>
@@ -153,13 +155,12 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 			options.layers,
 		)
 
-	const liveSheet = (): string =>
-		render(
-			[...environments].flatMap(([name, entries]) => {
-				const own = server?.environments[name]
-				return own ? liveEntries(own, entries) : [...entries.values()]
-			}),
-		)
+	const live = (): Entry[] =>
+		[...environments].flatMap(([name, entries]) => {
+			const own = server?.environments[name]
+			return own ? liveEntries(own, entries) : [...entries.values()]
+		})
+	const liveSheet = (): string => render(live())
 
 	const main: Plugin & VitestHook = {
 		name: 'stylex',
@@ -266,6 +267,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 					entries.set(id, {
 						code,
 						rules: out.rules,
+						choices: out.choices,
 						files: new Set(out.files),
 						stamps: building ? stampsOf([id, ...out.files]) : new Map(),
 					})
@@ -334,6 +336,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 					entries.set(id, {
 						code,
 						rules: out.rules,
+						choices: out.choices,
 						files: new Set(out.files),
 						stamps: new Map(),
 					})
@@ -408,7 +411,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 					if (name in bundle) mine.sheets.add(path.join(to, name))
 		},
 	}
-	return [main, HANDSHAKE]
+	return [main, handshake(() => live().flatMap((entry) => entry.choices))]
 
 	/** One this build made itself is not made again, unless it is watching. */
 	function isFinal(name: string, context: Rollup.PluginContext): boolean {
@@ -526,9 +529,10 @@ function devSheet(server: ViteDevServer, current: () => string): DevSheet {
 
 /**
  * A page ignores an update for a module it has not run yet, and it runs the sheet only when the
- * whole first import graph has arrived. So the sheet reports which one it is once it runs.
+ * whole first import graph has arrived. So the sheet reports which one it is once it runs. It also
+ * brings what finds elements with two results.
  */
-const HANDSHAKE: Plugin = {
+const handshake = (choices: () => readonly Choice[]): Plugin => ({
 	name: 'stylex:handshake',
 	enforce: 'post',
 	apply: 'serve',
@@ -544,11 +548,19 @@ import.meta.hot?.on('${STALE}', () => {
 	url.searchParams.set('t', Date.now())
 	return import(/* @vite-ignore */ url.href)
 })
-import.meta.hot?.send('${EVENT}', '${seen}')`,
+import.meta.hot?.send('${EVENT}', '${seen}')
+;(${watchResults.toString()})(${JSON.stringify(unique(choices()))})`,
 			map: null,
 		}
 	},
-}
+})
+
+/** A style the server and the client both compiled is there twice. */
+const unique = (choices: readonly Choice[]): Choice[] => [
+	...new Map(
+		choices.map((choice) => [choice.flat().join(' '), choice]),
+	).values(),
+]
 
 const imported = new WeakSet<EnvironmentModuleNode>()
 const firsts = new WeakMap<DevEnvironment, Set<EnvironmentModuleNode>>()

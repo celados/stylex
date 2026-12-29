@@ -29,6 +29,9 @@ order modules were compiled in nor an earlier version of a file shows in it.
 
 Merge once. Two `props()` results on one element (two spreads, or a class joined to another) have
 no order: which of two rules wins is then up to the sheet. Pass styles on and merge at the element.
+The dev server's page reports an element that has two and sets one property twice, in the console.
+It cannot see a `null` that was meant to take back a style of the other result, nor inside shadow
+roots.
 
 ## Conditions
 
