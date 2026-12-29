@@ -87,12 +87,12 @@ describe('refuses', () => {
 		[
 			'an object changed through another name',
 			`const c = { a: 'red' }, d = c\nd.a = 'blue'\n${style('...c, color: c.a')}`,
-			'is changed',
+			'may be changed',
 		],
 		[
 			'a function that is replaced',
 			`function f() { return 'red' }\nf = () => 'blue'\n${style('color: f()')}`,
-			'is changed',
+			'may be changed',
 		],
 		[
 			'a constant read before it is declared, inside a function',
@@ -187,6 +187,66 @@ describe('refuses', () => {
 			`export const v = stylex.defineVars({ a: { '@media print': '1px' } })`,
 			'default',
 		],
+		[
+			'a misspelt property that is only unset',
+			style(`colour: null`),
+			'Unknown CSS property',
+		],
+		[
+			'a refused shorthand that is only unset',
+			style(`border: null`),
+			'borderWidth',
+		],
+		[
+			'`!important` in two parts',
+			style(`padding: '8px! important'`),
+			'!important',
+		],
+		['a comment', style(`color: 'red /* later'`), 'comment'],
+		['a value that escapes its end', style(`color: 'red\\\\'`), 'backslash'],
+		[
+			'no fallback at all',
+			style(`color: stylex.firstThatWorks()`),
+			'at least one',
+		],
+		...[
+			':not(:hovre)',
+			':has(:hovre)',
+			':is(main > :hovre)',
+			':nth-child(1 of :hovre)',
+			':hover(a)',
+			':nth-child',
+			':is(a,)',
+		].map((at): [string, string, string] => [
+			`\`${at}\``,
+			style(`color: { default: 'red', '${at}': 'blue' }`),
+			'`',
+		]),
+		[
+			'an at-rule that ends early',
+			style(`color: { default: 'red', '@media (width > 1px){}': 'blue' }`),
+			'Unexpected',
+		],
+		[
+			'a theme of another type',
+			`const v = stylex.defineVars({ a: stylex.types.length(5) })\nexport const t = stylex.createTheme(v, { a: stylex.types.number(20) })`,
+			'<length>',
+		],
+		[
+			'a fraction for a whole number',
+			`const v = stylex.defineVars({ n: stylex.types.integer(7) })\n${style('[v.n]: 1.5')}`,
+			'not an integer',
+		],
+		...[
+			`const key = 'missing'\nexport const p = stylex.props(s[key])`,
+			`export const p = stylex.props(s['miss' + 'ing'])`,
+			`const last = s.missing\nexport const p = stylex.props(last)`,
+			`const last = s.missing\nexport const p = (on) => stylex.props(on && last)`,
+		].map((code): [string, string, string] => [
+			`a missing style: ${code}`,
+			`const s = stylex.create({ a: {} })\n${code}`,
+			'do not define `missing`',
+		]),
 	]
 	for (const [what, code, says] of cases)
 		test(what, async () => expect(await refuse(code)).toContain(says))
@@ -199,6 +259,46 @@ test('an error points at the authored code', async () => {
 	expect(error).toMatchObject({
 		file: expect.stringContaining('generated.ts'),
 		offset: expect.any(Number),
+	})
+})
+
+// Proved, not searched for: evaluate.test.ts tries every way round it.
+describe('a constant', () => {
+	const read = (code: string) =>
+		refuse(`const p = { color: 'red' }\n${code}\n${style('color: p.color')}`)
+	test('that may be changed is refused, wherever it goes', async () => {
+		for (const code of [
+			`const theme = { paint(x) { x.color = 'blue' } }\ntheme.paint(p)`,
+			`const paint = (x) => { x.color = 'blue' }\nconst apply = paint\napply(p)`,
+			`const items = []\nitems.push(p)\nitems[0].color = 'blue'`,
+			`import { paint } from './paint.ts'\npaint(p)`,
+		])
+			expect(await read(code)).toContain('stylex.defineConsts()')
+	})
+	test('that is only read is followed', async () => {
+		for (const code of [
+			`const values = Object.values(p)\nvalues.sort()`,
+			`const { unused, ...copy } = p\ncopy.color = 'blue'`,
+			`const other = {}\nconst both = { p, other }\nboth.other.color = 'blue'`,
+			`export const show = (x) => { x.color = 'blue'; return x === p }`,
+		])
+			expect(await read(code)).toBe('compiled')
+	})
+	test('that is declared one is a frozen copy', async () => {
+		const { code } =
+			await compile(`${S}const q = { x: [1] }\nconst c = stylex.defineConsts({ q })
+			export const result = [c.q === q, c.q.x, () => { ((all) => { all.q.x[0] = 2 })(c) }]
+		`)
+		const [same, x, change] = Object.values(Object(run(code)['result']))
+		expect([same, x]).toEqual([false, [1]])
+		expect(change).toThrow()
+	})
+	test('that goes where nobody can follow can be declared one', async () => {
+		expect(
+			await refuse(
+				`import { paint } from './paint.ts'\nconst p = stylex.defineConsts({ color: 'red' })\npaint(p)\n${style('color: p.color')}`,
+			),
+		).toBe('compiled')
 	})
 })
 
@@ -362,7 +462,7 @@ describe('an import', () => {
 				{},
 				`import { KEYS } from './constants.ts'\nKEYS.ink = 'blue'\nconst tone = KEYS.ink`,
 			),
-		).toContain('is changed')
+		).toContain('may be changed')
 	})
 })
 
@@ -402,6 +502,49 @@ test('a class name depends on what the rule says and on nothing else', async () 
 		),
 	])
 	expect(one.split('\n').sort()).toEqual(two.split('\n').sort())
+})
+
+test('the last fallback of a variable is written as its property takes it', async () => {
+	const text = await css(`export const s = stylex.create({
+		a: { '::before': { content: stylex.firstThatWorks('var(--label)', 'hello') } },
+		b: { transitionProperty: stylex.firstThatWorks('var(--p)', 'backgroundColor') },
+		c: { width: stylex.firstThatWorks('min-content', 'var(--w)', 8) },
+	})`)
+	expect(text).toContain('content:var(--label, "hello")')
+	expect(text).toContain('transition-property:var(--p, background-color)')
+	expect(text).toContain('width:var(--w, 8px);width:min-content')
+})
+
+describe('a condition', () => {
+	const winner = async (first: string, second: string) => {
+		const { rules } = await compile(
+			`${S}${style(`color: { ${first}: 'red', ${second}: 'blue' }`)}`,
+		)
+		const last = rules.toSorted((a, b) => a.priority - b.priority).at(-1)
+		return last?.css.includes('blue') ? 'second' : 'first'
+	}
+	test('of the surroundings weighs the same however it is spaced', async () => {
+		for (const state of [':is([data-a], [data-b])', ':is([data-a],  [data-b])'])
+			expect(
+				await winner(
+					`[stylex.when.ancestor('${state}')]`,
+					`'@supports (display: grid)'`,
+				),
+			).toBe('second')
+	})
+	test('of an attribute loses to a later one that can hold with it', async () => {
+		for (const [a, b] of [
+			[`'[data-state=open]'`, `'[data-state=open i]'`],
+			[`'[data-state=open ]'`, `'[data-state=open]'`],
+			[`'[data-state="open"]'`, `'[data-state=open]'`],
+		] as const)
+			expect(await winner(a, b)).toBe('second')
+	})
+	test('may name a class after a state inside `:is()`', async () => {
+		expect(
+			await css(style(`color: { ':is(div:hover.card)': 'red' }`)),
+		).toContain(':where(:is(div:hover.card))')
+	})
 })
 
 describe('a conditional variable', () => {

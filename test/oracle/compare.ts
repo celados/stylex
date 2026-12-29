@@ -3,7 +3,7 @@ import type { Browser, CDPSession, Page } from 'playwright'
 import type { Case } from './generate.ts'
 import type { Program, Rendered } from './program.ts'
 
-import { expected, type State, type Vars } from './model.ts'
+import { expected, PLACES, type State, type Vars } from './model.ts'
 
 export type Difference = { index: number; state: State; lines: string[] }
 export type Result = {
@@ -33,7 +33,8 @@ function page(
 		const parent = [program?.marker, themed ? program?.theme : '']
 			.filter(Boolean)
 			.join(' ')
-		return `<section id=p${i} class="${parent}"><i id=s${i} class="${program?.near ?? ''}"></i><div id=a${i} class="${own?.class ?? ''}" style="${style.replaceAll('"', '&quot;')}">x</div></section>`
+		const near = `class="${program?.near ?? ''}"`
+		return `<section id=parent${i} class="${parent}"><i id=before${i} ${near}></i><div id=self${i} class="${own?.class ?? ''}" style="${style.replaceAll('"', '&quot;')}">x<em id=child${i} ${near}></em></div><b id=after${i} ${near}></b></section>`
 	})
 	return `${BASE}${program ? `<style>${program.css}</style>` : ''}<style id=reference></style><span id=plain>x</span>${cases.join('')}`
 }
@@ -69,7 +70,7 @@ function snapshot(count: number): {
 	}
 	const boxes: string[] = []
 	for (let i = 0; i < count; i++) {
-		const element = at(`a${i}`)
+		const element = at(`self${i}`)
 		boxes.push(
 			read(element),
 			read(element, '::before'),
@@ -82,8 +83,8 @@ function snapshot(count: number): {
 		document.documentElement,
 		document.body,
 		at('plain'),
-		at('p0'),
-		at('s0'),
+		at('parent0'),
+		at('before0'),
 	].map((element) => {
 		const style = getComputedStyle(element)
 		return names
@@ -103,7 +104,8 @@ async function drive(page: Page): Promise<Driver> {
 	const { root } = await session.send('DOM.getDocument', { depth: -1 })
 	const { nodeIds } = await session.send('DOM.querySelectorAll', {
 		nodeId: root.nodeId,
-		selector: 'section, section > i, section > div',
+		// In document order, which is that of `PLACES`.
+		selector: 'section, section *',
 	})
 	return { session, ids: nodeIds }
 }
@@ -114,29 +116,18 @@ async function force({ ids, session }: Driver, state: State): Promise<void> {
 		[...on].filter((name) => name.length > 1)
 	await Promise.all(
 		ids.map((nodeId, i) => {
-			const which =
-				[state.parent, state.sibling, state.self][i % 3] ?? new Set()
+			const place = PLACES[i % PLACES.length] ?? 'self'
 			return session.send('CSS.forcePseudoState', {
 				nodeId,
-				forcedPseudoClasses: real(which),
+				forcedPseudoClasses: real(state[place]),
 			})
 		}),
 	)
 }
 
-function attributes(state: {
-	self: string[]
-	parent: string[]
-	sibling: string[]
-}): void {
-	for (const [prefix, on] of [
-		['p', state.parent],
-		['s', state.sibling],
-		['a', state.self],
-	] as const)
-		for (const element of document.querySelectorAll(
-			`[id^=${prefix}]:not(#plain)`,
-		))
+function attributes(state: Record<string, string[]>): void {
+	for (const [place, on] of Object.entries(state))
+		for (const element of document.querySelectorAll(`[id^=${place}]`))
 			for (const name of ['a', 'b'])
 				element.toggleAttribute(`data-${name}`, on.includes(name))
 }
@@ -171,17 +162,15 @@ export async function compare(options: {
 			])
 			const drivers = await Promise.all([actual, reference].map(drive))
 			for (const state of states.filter((s) => s.themed === themed)) {
-				const on = {
-					self: [...state.self],
-					parent: [...state.parent],
-					sibling: [...state.sibling],
-				}
+				const on = Object.fromEntries(
+					PLACES.map((place) => [place, [...state[place]]]),
+				)
 				const css = cases
 					.map((c, i) =>
 						Object.entries(expected(c.styles, vars, state))
 							.map(
 								([box, own]) =>
-									`#a${i}${box}{${own.map(([k, v]) => `${kebab(k)}:${/^transitionProperty$/.test(k) ? kebab(v) : v}`).join(';')}}`,
+									`#self${i}${box}{${own.map(([k, v]) => `${kebab(k)}:${/^transitionProperty$/.test(k) ? kebab(v) : v}`).join(';')}}`,
 							)
 							.join(''),
 					)

@@ -87,20 +87,11 @@ export function styleKey(key: string): string {
 	return /^var\((--[^,()]+)\)$/.exec(key)?.[1] ?? key
 }
 
-const variableUnits = new Map<string, NumberUnit>()
-
-/** What a bare number means for a variable whose type is registered. */
-export function variableUnit(name: string, unit: NumberUnit | undefined): void {
-	if (unit) variableUnits.set(name, unit)
-	else variableUnits.delete(name)
-}
-
 const cache = new Map<string, Property>()
 
 /** The property a style key names, or an error for one the compiler cannot place in the cascade. */
 export function property(key: string): Property {
-	if (key.startsWith('--'))
-		return { name: key, rank: 3, unit: variableUnits.get(key) ?? 'none' }
+	if (key.startsWith('--')) return { name: key, rank: 3, unit: 'none' }
 	const known = cache.get(key)
 	if (known) return known
 	const found = lookup(key)

@@ -137,8 +137,14 @@ const AROUND = [
 	'parent:hover',
 	'parent:focus',
 	'parent:is([data-a])',
-	'sibling:hover',
-	'sibling:is([data-a])',
+	'before:hover',
+	'before:is([data-a])',
+	'after:hover',
+	'after:is([data-a])',
+	'beside:hover',
+	'beside:is([data-a])',
+	'child:hover',
+	'child:is([data-a])',
 ]
 
 export type Case = {

@@ -17,14 +17,22 @@ export type Program = {
 	theme: string
 }
 
+const RELATIONS: Record<string, string> = {
+	parent: 'ancestor',
+	before: 'siblingBefore',
+	after: 'siblingAfter',
+	beside: 'anySibling',
+	child: 'descendant',
+}
+
 /** Writes the cases as the module an author would write. */
 function source(cases: readonly Case[], vars: Vars): string {
 	const condition = (at: string): string => {
-		const around = /^(parent|sibling)(:.+)$/.exec(at)
-		if (!around) return JSON.stringify(at)
-		return around[1] === 'parent'
-			? `[stylex.when.ancestor(${JSON.stringify(around[2])})]`
-			: `[stylex.when.siblingBefore(${JSON.stringify(around[2])}, near)]`
+		const [, place = '', state] = /^([a-z]+)(:.+)$/.exec(at) ?? []
+		const relation = RELATIONS[place]
+		return relation
+			? `[stylex.when.${relation}(${JSON.stringify(state)}${place === 'parent' ? '' : ', near'})]`
+			: JSON.stringify(at)
 	}
 	const leaf = (value: string | number): string =>
 		typeof value === 'number' || !value.includes('$')
@@ -136,7 +144,7 @@ export function run(code: string): Record<string, unknown> {
 	// oxlint-disable-next-line typescript/no-implied-eval, typescript/no-unsafe-type-assertion -- the test runs the module it just compiled
 	const module = new Function(
 		'stylex',
-		`${body}\nreturn { ${names.join(', ')} }`,
+		`'use strict';${body}\nreturn { ${names.join(', ')} }`,
 	) as (stylex: typeof runtime) => Record<string, unknown>
 	return module(runtime)
 }

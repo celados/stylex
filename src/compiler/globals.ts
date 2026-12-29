@@ -1,18 +1,11 @@
-import type { NumberUnit } from './property-table.ts'
 import type { Rule } from './rule.ts'
 
 import { branches, type Leaf } from './condition.ts'
 import { StylexError } from './error.ts'
 import { hash } from './hash.ts'
-import {
-	kebab,
-	mergeKey,
-	property,
-	styleKey,
-	variableUnit,
-} from './properties.ts'
-import { Fallbacks } from './style.ts'
-import { checked, cssValue } from './value.ts'
+import { kebab, mergeKey, property, styleKey } from './properties.ts'
+import { Fallbacks, NUMBER } from './style.ts'
+import { Chain, checked, cssValue, typedNumber } from './value.ts'
 
 /** A `stylex.types.*` value: the variable is registered, so it can be animated and is checked. */
 export class Typed {
@@ -24,15 +17,20 @@ export class Typed {
 	}
 }
 
-type Type = {
+export type Type = {
 	syntax: string
 	/** What the registration needs and no element sees: the group's rule sets the variable. */
 	initial: string
 	/** A number as this type writes it. */
 	number?: (value: number) => string
-	/** What a bare number set on the variable becomes. */
-	unit?: NumberUnit
+	/** What a run-time number gets, or `INTEGER`; without one it is refused. */
+	unit?: string
 }
+/** What the variables a definition reads are registered as, by their CSS name. */
+export type VariableTypes = ReadonlyMap<string, Type>
+
+/** The unit of a run-time number that has to be whole. */
+const INTEGER = '#'
 
 const zero = (unit: string) => (value: number) => {
 	if (value !== 0)
@@ -55,11 +53,11 @@ const TYPES: Record<string, Type> = {
 				throw new StylexError(`${value} is not an integer.`)
 			return String(value)
 		},
-		unit: 'none',
+		unit: INTEGER,
 	},
 	length: { syntax: '<length>', initial: '0px', ...px },
 	lengthPercentage: { syntax: '<length-percentage>', initial: '0px', ...px },
-	number: { syntax: '<number>', initial: '0', number: String, unit: 'none' },
+	number: { syntax: '<number>', initial: '0', number: String, unit: '' },
 	percentage: {
 		syntax: '<percentage>',
 		initial: '0%',
@@ -80,11 +78,7 @@ export function typed(name: string, value: unknown): Typed {
 
 function complete(type: Type, value: unknown): Typed {
 	const text = (v: unknown): unknown => {
-		if (typeof v === 'number') {
-			if (!type.number || !Number.isFinite(v))
-				throw new StylexError(`${v} is not a ${type.syntax}.`)
-			return type.number(v)
-		}
+		if (typeof v === 'number') return typedNumber(type, v)
 		if (typeof v !== 'object' || v === null || Array.isArray(v)) return v
 		return Object.fromEntries(
 			Object.entries(v).map(([k, inner]) => [k, text(inner)]),
@@ -214,16 +208,16 @@ export function defineVars(
 		const name = key.startsWith('--') ? key : `--x${hash(`${id}.${key}`)}`
 		vars.set(key, name)
 		if (value instanceof Typed) {
-			const { initial, syntax, unit } = value.type
+			const { initial, syntax } = value.type
 			types.set(key, value.type)
-			variableUnit(name, unit ?? 'invalid')
 			rules.push({
 				key: `@${name}`,
 				css: `@property ${name}{syntax:"${syntax}";inherits:true;initial-value:${initial}}`,
 				priority: -1,
 				property: '',
+				registers: syntax,
 			})
-		} else variableUnit(name, undefined)
+		}
 		declare(name, value, declarations)
 	}
 	const selector = `${options.shadowRoot ? ':root,:host' : ':root'},.${className}`
@@ -254,6 +248,10 @@ export function createTheme(
 				`The theme sets \`${key}\`, which the variables do not define.`,
 			)
 		const type = group.types.get(key)
+		if (type && value instanceof Typed && value.type !== type)
+			throw new StylexError(
+				`The theme gives \`${key}\` a ${value.type.syntax}; the variable is a ${type.syntax}.`,
+			)
 		const own = value instanceof Typed ? value.value : value
 		declare(name, type ? complete(type, own) : own, declarations)
 	}
@@ -265,45 +263,70 @@ export function createTheme(
 	return className
 }
 
-function plainDeclarations(raw: unknown, what: string): string {
+function plainDeclarations(
+	raw: unknown,
+	what: string,
+	types: VariableTypes,
+	plain: [string, string][],
+): string {
 	return entries(raw, what)
-		.filter(([, value]) => value !== null)
 		.map(([authored, value]) => {
-			const key = mergeKey(styleKey(authored))
+			const own = styleKey(authored)
+			// Looked up under its own name first: a misspelt or refused one is no better unset.
+			property(own)
+			if (value === null) return ''
+			const key = mergeKey(own)
 			const { name } = property(key)
+			const type = own === authored ? undefined : types.get(own)
 			const values = value instanceof Fallbacks ? value.values : [value]
 			return values
 				.map((v) => {
-					if (typeof v !== 'string' && typeof v !== 'number')
+					if (
+						typeof v !== 'string' &&
+						typeof v !== 'number' &&
+						!(v instanceof Chain)
+					)
 						throw new StylexError(
 							`\`${authored}\` in ${what} must be a string or a number, got ${describe(v)}.`,
 						)
-					return `${name}:${cssValue(key, v)};`
+					const css = cssValue(key, v, type)
+					if (name.startsWith('--') && NUMBER.test(css)) plain.push([name, css])
+					return `${name}:${css};`
 				})
 				.join('')
 		})
 		.join('')
 }
 
-export function keyframes(raw: unknown, emit: (rule: Rule) => void): string {
+export function keyframes(
+	raw: unknown,
+	types: VariableTypes,
+	emit: (rule: Rule) => void,
+): string {
+	const plain: [string, string][] = []
 	const frames = entries(raw, 'stylex.keyframes')
 		.map(([at, frame]) => {
 			if (!/^(?:from|to|[\d.]+%)(?:\s*,\s*(?:from|to|[\d.]+%))*$/.test(at))
 				throw new StylexError(
 					`\`${at}\` is not a keyframe (from, to or a percentage).`,
 				)
-			return `${at}{${plainDeclarations(frame, 'stylex.keyframes')}}`
+			return `${at}{${plainDeclarations(frame, 'stylex.keyframes', types, plain)}}`
 		})
 		.join('')
 	const name = `x${hash(`@keyframes${frames}`)}`
-	emit(outside(name, `@keyframes ${name}{${frames}}`))
+	emit({ ...outside(name, `@keyframes ${name}{${frames}}`), plain })
 	return name
 }
 
-export function positionTry(raw: unknown, emit: (rule: Rule) => void): string {
-	const css = plainDeclarations(raw, 'stylex.positionTry')
+export function positionTry(
+	raw: unknown,
+	types: VariableTypes,
+	emit: (rule: Rule) => void,
+): string {
+	const plain: [string, string][] = []
+	const css = plainDeclarations(raw, 'stylex.positionTry', types, plain)
 	const name = `--x${hash(`@position-try${css}`)}`
-	emit(outside(name, `@position-try ${name}{${css}}`))
+	emit({ ...outside(name, `@position-try ${name}{${css}}`), plain })
 	return name
 }
 
@@ -311,8 +334,10 @@ const PARTS = new Set(['group', 'imagePair', 'old', 'new'])
 
 export function viewTransitionClass(
 	raw: unknown,
+	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
+	const plain: [string, string][] = []
 	const parts = entries(raw, 'stylex.viewTransitionClass').map(
 		([part, styles]) => {
 			if (!PARTS.has(part))
@@ -321,7 +346,7 @@ export function viewTransitionClass(
 				)
 			return [
 				kebab(part),
-				plainDeclarations(styles, 'stylex.viewTransitionClass'),
+				plainDeclarations(styles, 'stylex.viewTransitionClass', types, plain),
 			] as const
 		},
 	)
@@ -333,6 +358,7 @@ export function viewTransitionClass(
 			.join(''),
 		priority: 0,
 		property: 'view-transition',
+		plain,
 	})
 	return className
 }

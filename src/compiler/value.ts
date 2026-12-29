@@ -1,3 +1,5 @@
+import type { Type } from './globals.ts'
+
 import { StylexError } from './error.ts'
 import { kebab, property } from './properties.ts'
 
@@ -114,8 +116,16 @@ const cache = new Map<string, string>()
  * The CSS text of one authored value. Only what cannot change its meaning is rewritten (outer
  * whitespace, numbers to their unit); shortening is the minifier's job.
  */
-export function cssValue(key: string, value: string | number): string {
-	if (typeof value === 'number') return number(key, value)
+export function cssValue(
+	key: string,
+	value: string | number | Chain,
+	/** Of a variable that is registered. */
+	type?: Type,
+): string {
+	if (value instanceof Chain)
+		return value.text((last) => cssValue(key, last, type))
+	if (typeof value === 'number')
+		return type ? typedNumber(type, value) : number(key, value)
 	const id = `${key}\0${value}`
 	let css = cache.get(id)
 	if (css === undefined) {
@@ -139,6 +149,12 @@ function number(key: string, value: number): string {
 	return `${value}${numberUnit(key)}`
 }
 
+export function typedNumber(type: Type, value: number): string {
+	if (!type.number || !Number.isFinite(value))
+		throw new StylexError(`${value} is not a ${type.syntax}.`)
+	return type.number(value)
+}
+
 function text(key: string, value: string): string {
 	const trimmed = value.trim()
 	if (QUOTED.has(key)) return content(trimmed)
@@ -154,14 +170,16 @@ function text(key: string, value: string): string {
 /** The tokens of a value that can stand in a declaration without ending or outranking it. */
 export function checked(key: string, value: string): Token[] {
 	const parts = tokens(value)
-	const bare = (t: Token) => t.text.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '')
-	if (
-		parts.some(
-			(t, i) =>
-				t.kind !== 'string' &&
-				(/!\s*important/i.test(bare(t)) || (t.text === '!' && i > 0)),
+	const bare = value.replace(/(["'])(?:\\[\s\S]|(?!\1)[^\\])*\1/g, '""')
+	if (bare.includes('/*'))
+		throw new StylexError(
+			`\`${key}: ${value}\`: a comment has no place in a value.`,
 		)
-	)
+	if (/(?<!\\)(?:\\\\)*\\$/.test(bare))
+		throw new StylexError(
+			`\`${key}: ${value}\` ends in a backslash, which would take the next character with it.`,
+		)
+	if (/!\s*important/i.test(bare))
 		throw new StylexError(
 			`\`${key}: ${value}\`: \`!important\` reverses the order of cascade layers, so the wrong style would win. Pass the style later instead.`,
 		)
@@ -172,13 +190,33 @@ export function checked(key: string, value: string): Token[] {
 const LATE = /\b(?:var|env|attr)\(/i
 const VAR = /^var\(\s*(--[\w-]+)\s*\)$/
 
+/** `var(--a, var(--b, last))`; the last value is completed as the property's own would be. */
+export class Chain {
+	readonly names: readonly string[]
+	readonly last: string | number | undefined
+	constructor(names: readonly string[], last: string | number | undefined) {
+		this.names = names
+		this.last = last
+	}
+
+	/** As CSS; `complete` writes the last value the way the property it ends up in takes it. */
+	text(complete: (last: string | number) => string): string {
+		return this.names.reduceRight(
+			(inner, name) => `var(${name}${inner && `, ${inner}`})`,
+			this.last === undefined ? '' : complete(this.last),
+		)
+	}
+}
+
 /**
  * `firstThatWorks(a, b, c)`: declarations in ascending preference. The browser cannot reject a
  * `var()` when it parses, so a variable falls back inside `var()` and ends the list.
  */
 export function firstThatWorks(
 	values: readonly (string | number)[],
-): (string | number)[] {
+): (string | number | Chain)[] {
+	if (values.length === 0)
+		throw new StylexError('stylex.firstThatWorks takes at least one value.')
 	const late = values.findIndex(
 		(v) => typeof v === 'string' && LATE.test(v) && !VAR.test(v),
 	)
@@ -186,29 +224,21 @@ export function firstThatWorks(
 		throw new StylexError(
 			`firstThatWorks: a browser accepts \`${values[late]}\` before it knows the variable, so nothing after it is ever used. Put the fallback inside: \`var(--x, …)\`.`,
 		)
-	const first = values.findIndex((v) => typeof v === 'string' && VAR.test(v))
+	const variable = (value: string | number | undefined) =>
+		typeof value === 'string' ? VAR.exec(value)?.[1] : undefined
+	const first = values.findIndex((v) => variable(v) !== undefined)
 	if (first === -1) return [...values].reverse()
-	const chain: string[] = []
-	let last: string | undefined
+	const names: string[] = []
 	for (const value of values.slice(first)) {
-		const name = typeof value === 'string' ? VAR.exec(value)?.[1] : undefined
-		if (name) chain.push(name)
-		else {
-			if (typeof value === 'number')
-				throw new StylexError(
-					`firstThatWorks: write ${value} with its unit; inside \`var()\` a number is not completed.`,
-				)
-			last = value
-			break
-		}
+		const name = variable(value)
+		if (name === undefined) break
+		names.push(name)
 	}
-	const unused = values[first + chain.length + (last === undefined ? 0 : 1)]
-	if (unused !== undefined)
+	const end = first + names.length
+	const last = values[end]
+	if (end + 1 < values.length)
 		throw new StylexError(
-			`firstThatWorks: \`${unused}\` is never used: a \`var()\` has one fallback, \`${last}\`, and the browser does not check it.`,
+			`firstThatWorks: \`${values[end + 1]}\` is never used: a \`var()\` has one fallback, \`${last}\`, and the browser does not check it.`,
 		)
-	let css = last
-	for (const name of chain.reverse())
-		css = css === undefined ? `var(${name})` : `var(${name}, ${css})`
-	return [css ?? '', ...values.slice(0, first).reverse()]
+	return [new Chain(names, last), ...values.slice(0, first).reverse()]
 }

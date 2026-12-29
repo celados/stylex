@@ -6,4 +6,8 @@ export type Rule = {
 	priority: number
 	/** What it declares; rules of equal priority are grouped by it. */
 	property: string
+	/** Set on a variable's registration: what its type is. */
+	registers?: string
+	/** Variables it gives a plain number, or a run-time value nobody gave a unit, with the value. */
+	plain?: readonly (readonly [variable: string, value: string])[]
 }

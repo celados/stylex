@@ -8,7 +8,7 @@ import { random } from './generate.ts'
 import { compile, run } from './program.ts'
 
 const NAMES = ['a', 'b', 'c', 'x', 'y', 'stylex', 'undefined', 'Array']
-const KINDS = ['value', 'text', 'number', 'list', 'record'] as const
+const KINDS = ['value', 'text', 'number', 'list', 'record', 'tree'] as const
 /** `value` may be anything a style can hold, `null` and `undefined` too. */
 type Kind = (typeof KINDS)[number]
 type Names = ReadonlyMap<string, Kind>
@@ -37,6 +37,7 @@ function writer(next: Next) {
 		number: ['0', '1', '2.5', '-3'],
 		list: [`['blue']`, `[null, 1]`],
 		record: [`{ a: 'red', b: null }`],
+		tree: [`{ a: { a: 'red' }, b: { b: 'teal' } }`],
 	}
 
 	/** A function of random parameters, and arguments that suit them. */
@@ -92,6 +93,10 @@ function writer(next: Next) {
 				: []),
 		].join(', ')} })`
 	}
+	const tree = (names: Names, depth: number): string =>
+		next() < 0.3
+			? `({ ...${expression(names, depth - 1, 'tree')}, b: ${expression(names, depth - 1, 'record')} })`
+			: `({ a: ${expression(names, depth - 1, 'record')}, b: ${expression(names, depth - 1, 'record')} })`
 	const list = (names: Names, depth: number): string => {
 		const roll = next()
 		const sub = () => expression(names, depth - 1, 'list')
@@ -122,12 +127,18 @@ function writer(next: Next) {
 		}
 		if (roll < 0.4)
 			return `(${sub('value')} ${pick(['===', '!=='])} ${sub('value')} ? ${sub(kind)} : ${sub(kind)})`
-		if (kind === 'record') return record(names, depth)
+		if (kind === 'record')
+			return next() < 0.3
+				? `${sub('tree')}${pick(['.a', `['b']`])}`
+				: record(names, depth)
+		if (kind === 'tree') return tree(names, depth)
 		if (kind === 'list') return list(names, depth)
 		if (kind === 'number')
 			return `(${sub(kind)} ${pick(['+', '-', '*', '%'])} ${sub(kind)})`
 		if (kind === 'text')
 			return pick([
+				// A default sees what is around the function, not what its body declares.
+				`((g = () => ${sub(kind)}) => { const ${pick(NAMES)} = ${pick(plain[kind])}; return g() })()`,
 				`\`${pick(['', 'n'])}\${${sub(pick(['text', 'number']))}}\``,
 				`(${sub(kind)} + ${sub(pick(['text', 'number']))})`,
 				`(${sub('value')} || ${sub(kind)})`,
@@ -136,25 +147,90 @@ function writer(next: Next) {
 			? read(names, depth)
 			: `(${sub(kind)} ${pick(['??', '||', '&&'])} ${sub(kind)})`
 	}
-	/** Something that writes into a constant, directly or by a way round. */
+	/** Something that writes into a constant, directly or by a way round, or only seems to. */
 	const change = (names: Names): string => {
-		const name = pick([...having(names, 'record'), ...having(names, 'list')])
+		const inTree = having(names, 'tree')
+		const flat = [...having(names, 'record'), ...having(names, 'list')]
+		const at = pick([`'a'`, `'b'`, '0'])
+		const write = (to: string) => `${to}[${at}] = 'changed'`
+		if (inTree.length > 0 && (flat.length === 0 || next() < 0.4)) {
+			const name = pick(inTree)
+			return pick([
+				write(`${name}.a`),
+				`{ const y = { ...${name} }; ${write('y.a')} }`,
+				`{ const y = { ...${name} }; y.a = {}; ${write('y.a')} }`,
+				`{ const { b, ...y } = ${name}; ${write(pick(['b', 'y.a', 'y']))} }`,
+				`{ const { a: x } = ${name}; ${write('x')} }`,
+				`{ const y = Object.values(${name}); ${write(pick(['y[0]', 'y']))} }`,
+				`{ const [[, x]] = Object.entries(${name}); ${write('x')} }`,
+				`{ const x = Object.fromEntries(Object.entries(${name})); ${write(pick(['x.a', 'x']))} }`,
+				`for (const y in ${name}) ${write(`${name}[y]`)}`,
+				`Object.keys(${name}).forEach((y) => { ${write(`${name}[y]`)} })`,
+				`for (const [, x] of Object.entries(${name})) ${write('x')}`,
+				`{ const x = Object.assign({}, ${name}); ${write(pick(['x', 'x.a']))} }`,
+				`{ const x = Object.values(${name}).slice(); x.reverse(); ${write(pick(['x', 'x[0]', 'x.pop()']))} }`,
+				`{ const x = structuredClone(${name}); ${write('x.a')} }`,
+				`{ const x = [...Object.values(${name})].at(-1); ${write('x')} }`,
+				`{ const x = Object.values(${name}).find(Boolean); ${write('x')} }`,
+				`((x) => (y) => { ${write('y.a')} })(1)(${name})`,
+			])
+		}
+		const name = pick(flat)
 		const other = pick([...names.keys()])
-		const at = pick([`'a'`, '0'])
 		return pick([
-			`${name}[${at}] = 'changed'`,
+			write(name),
 			`delete ${name}[${at}]`,
 			`Object.assign(${name}, { a: 'changed' })`,
 			`Object.defineProperty(${name}, ${at}, { value: 'changed', enumerable: true })`,
 			`${name}.reverse()`,
 			`${name}.push('changed')`,
-			`{ const x = ${name}; x[${at}] = 'changed' }`,
-			`{ const y = [${name}, ${other}]; y[0][${at}] = 'changed' }`,
-			`{ const y = { x: ${name} }; const { x: c } = y; c[${at}] = 'changed' }`,
-			`((y) => { y[${at}] = 'changed' })(${name})`,
-			`{ const y = (x) => x; y(${name})[${at}] = 'changed' }`,
-			`for (const y of [${name}]) y[${at}] = 'changed'`,
-			`[${name}].forEach((y) => { y[${at}] = 'changed' })`,
+			`{ const x = ${name}; ${write('x')} }`,
+			`{ const y = [${name}, ${other}]; ${write('y[0]')} }`,
+			`{ const y = { x: ${name} }; const { x: c } = y; ${write('c')} }`,
+			`((y) => { ${write('y')} })(${name})`,
+			`{ const y = (x) => x; ${write(`y(${name})`)} }`,
+			`for (const y of [${name}]) ${write('y')}`,
+			`[${name}].forEach((y) => { ${write('y')} })`,
+			`{ const y = { set(x) { ${write('x')} } }; y.set(${name}) }`,
+			`{ const y = { ${name} }; y.set = (x) => { ${write('x')} }; y.set(y.${name}) }`,
+			`{ const y = (x) => { ${write('x')} }; const g = y; g(${name}) }`,
+			`{ const y = Object.assign; y(${name}, { a: 'changed' }) }`,
+			`{ function y(x) { ${write('x')} } y(${name}) }`,
+			`{ function y() { ${write('arguments[0]')} } y(${name}) }`,
+			`{ const y = (z = ${name}) => { ${write('z')} }; y() }`,
+			`{ const y = ({ z = ${name} }) => { ${write('z')} }; y({}) }`,
+			`{ const { z = ${name} } = {}; ${write('z')} }`,
+			`{ const y = []; y.push(${name}); ${write('y[0]')} }`,
+			`{ const y = {}; y.z = ${name}; ${write('y.z')} }`,
+			write(`Array(2).fill(${name})[0]`),
+			`[${name}].reduce((z, y) => { ${write('y')}; return z }, 0)`,
+			`[1].reduce((z) => { ${write('z')}; return z }, ${name})`,
+			`{ let z; for (z of [${name}]) ${write('z')} }`,
+			`{ let z; z = ${name}; ${write('z')} }`,
+			`((...y) => { ${write('y[1]')} })({}, ${name})`,
+			`((...y) => { ${write('y[0]')} })(...[${name}])`,
+			`((y) => { ${write('y')} }).call(null, ${name})`,
+			`new (class { constructor(x) { ${write('x')} } })(${name})`,
+			`{ const y = () => ${name}; const z = y; ${write('z()')} }`,
+			`{ const y = { get z() { return ${name} } }; ${write('y.z')} }`,
+			`{ const y = new Map([[1, ${name}]]); ${write('y.get(1)')} }`,
+			`{ const y = () => { try { return ${name} } finally {} }; ${write('y()')} }`,
+			`{ const y = (0, ${name}); ${write('y')} }`,
+			`{ const y = 0 || ${name}; ${write('y')} }`,
+			`{ const y = [[${name}]].flat(); ${write('y[0]')} }`,
+			`{ const y = [${name}].concat([{}]); ${write('y[0]')} }`,
+			`[${name}, {}].sort(() => 0).map((x) => { ${write('x')} })`,
+			// These leave it alone.
+			`Object.values(${name}).sort()`,
+			`{ const y = { ...${name} }; ${write('y')} }`,
+			`{ const { a, ...y } = ${name}; ${write('y')} }`,
+			`{ const y = { p: ${name}, q: {} }; ${write('y.q')} }`,
+			`{ const y = [...${name}]; y.reverse() }`,
+			`{ const y = [${name}, {}]; y.reverse(); ${write('y[1]')} }`,
+			`{ const y = Object.assign({}, ${name}); ${write('y')} }`,
+			`{ const y = Object.assign({ x: ${name} }, {}); ${write('y.x')} }`,
+			`{ const ${name} = {}; ${write(name)} }`,
+			`((${name}) => { ${write(name)} })({})`,
 		])
 	}
 	return (): string => {
@@ -167,9 +243,8 @@ function writer(next: Next) {
 			lines.push(`const ${name} = ${expression(names, 2, kind)}`)
 			names.set(name, kind)
 		}
-		const objects =
-			having(names, 'record').length + having(names, 'list').length
-		if (objects > 0 && next() < 0.2)
+		const isObject = (kind: Kind) => /^(?:record|list|tree)$/.test(kind)
+		if ([...names.values()].some(isObject) && next() < 0.4)
 			lines.push(`try { ${change(names)} } catch {}`)
 		lines.push(
 			`export const out = stylex.defineConsts({ out: ${expression(names, 4, pick(KINDS))} })`,
@@ -178,18 +253,41 @@ function writer(next: Next) {
 	}
 }
 
-/** What the engine makes of the program, or `undefined` when it throws. */
-function native(code: string): { out: unknown } | undefined {
-	const body = `'use strict';${code.replace('export const out', 'const $out')}\nreturn $out`
+const body = (code: string): string =>
+	`'use strict';${code.replace('export const out', 'const $out')}\nreturn $out`
+
+/**
+ * What the other engine says. Bun's gets a closure in a default parameter wrong when the function
+ * declares the name it reads, so a difference counts only when Node sees it too.
+ */
+function agree(code: string, compiled: string): boolean {
+	const programs = [code, compiled.replace(/^import .*$/gm, '')].map(body)
+	const { exitCode } = Bun.spawnSync([
+		'node',
+		'-e',
+		`const [want, got] = ${JSON.stringify(programs)}.map((text) => new Function('stylex', text)({ defineConsts: (value) => value }).out)
+		require('node:assert').deepStrictEqual(got, want)`,
+	])
+	return exitCode === 0
+}
+
+function attempt<T>(run: () => T): { out: T } | undefined {
 	try {
-		// oxlint-disable-next-line typescript/no-implied-eval -- the generated program is the test's own
-		const program: unknown = new Function('stylex', body)({
-			defineConsts: (value: unknown) => value,
-		})
-		return { out: Object(program).out }
+		return { out: run() }
 	} catch {
 		return undefined
 	}
+}
+
+/** What the engine makes of the program, or `undefined` when it throws. */
+function native(code: string): { out: unknown } | undefined {
+	return attempt(() => {
+		// oxlint-disable-next-line typescript/no-implied-eval -- the generated program is the test's own
+		const program: unknown = new Function('stylex', body(code))({
+			defineConsts: (value: unknown) => value,
+		})
+		return Object(program).out
+	})
 }
 
 const shown = (value: unknown): string =>
@@ -216,13 +314,13 @@ test('gives what JavaScript gives, or refuses', async () => {
 		const want = native(code)
 		// The module does not run at all, and says so itself.
 		if (!want) continue
-		const line =
-			compiled.split('\n').find((l) => l.startsWith('export const out')) ?? ''
-		const got = Object(run(line)['out']).out
-		if (shown(want.out) === shown(got)) same++
+		// All of it: a value compiled in must not be caught by a name of the module.
+		const got = attempt(() => Object(run(compiled)['out']).out)
+		if ((got && shown(want.out) === shown(got.out)) || agree(code, compiled))
+			same++
 		else
 			wrong.push(
-				`${code}\n  JavaScript: ${shown(want.out)}\n  compiled: ${shown(got)}`,
+				`${code}\n  JavaScript: ${shown(want.out)}\n  compiled: ${shown(got?.out)}`,
 			)
 	}
 	expect(wrong.join('\n\n')).toBe('')

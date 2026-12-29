@@ -116,6 +116,31 @@ describe('a build', () => {
 		await page.close()
 	})
 
+	// Astra 2.1: the unit of a number hung on what had been compiled before, even by another app.
+	test('gives a variable its unit however often it runs, or refuses', async () => {
+		const files = (key: string): Files => ({
+			'main.ts': `${SHEET}import { v } from './vars.ts'\n${S}const s = stylex.create({ a: { [${key}]: 20, width: 'var(--size)' } })\nexport { v }\n${put('a', 's.a')}`,
+			'vars.ts': `${S}export const v = stylex.defineVars({ '--size': stylex.types.length(5) })`,
+		})
+		for (let round = 0; round < 2; round++) {
+			const page = await open(await bundle(files(`v['--size']`)))
+			expect(await css(page, 'a', 'width')).toBe('20px')
+			await page.close()
+			expect(await failure(bundle(files(`'--size'`)))).toContain('its group')
+		}
+	})
+
+	test('runs no module only a type comes from', async () => {
+		const files: Files = {
+			'theme.ts': `${S}export type Color = string\nexport const color = 'x'\nexport const v = stylex.defineVars({ '--tone': 'red' })\nObject.assign(window, { extra: true })`,
+			'main.ts': `import { Color, color } from './theme.ts'\n${SHEET}${S}const s = stylex.create({ a: { color: 'var(--tone, green)' as Color } })\n${put('a', 's.a')}`,
+		}
+		const page = await open(await bundle(files))
+		expect(await css(page, 'a', 'color')).toBe('rgb(0, 128, 0)')
+		expect(await page.evaluate(() => 'extra' in window)).toBe(false)
+		await page.close()
+	})
+
 	test('names the sheet by its content', async () => {
 		const name = async (color: string) => {
 			const output = await bundle({
@@ -195,14 +220,23 @@ describe('a server build', () => {
 	const both = async (
 		files: Files,
 		order: readonly ('client' | 'ssr')[] = ['client', 'ssr'],
+		client = 'client',
 	) => {
 		await using app = await project(files)
+		return await rounds(app, order, client)
+	}
+	const rounds = async (
+		app: Awaited<ReturnType<typeof project>>,
+		order: readonly ('client' | 'ssr')[],
+		client = 'client',
+	) => {
 		const builder = await createBuilder({
 			...app.config(),
 			builder: {},
 			ssr: { noExternal: true },
 			environments: {
-				client: {
+				[client]: {
+					consumer: 'client',
 					build: {
 						write: false,
 						rollupOptions: { input: `${app.root}/client.ts` },
@@ -226,7 +260,8 @@ describe('a server build', () => {
 			return first.output
 		}
 		const out: Record<string, readonly Asset[]> = {}
-		for (const name of order) out[name] = await run(name)
+		for (const name of order)
+			out[name] = await run(name === 'client' ? client : name)
 		return { client: out['client'] ?? [], ssr: out['ssr'] ?? [] }
 	}
 
@@ -266,6 +301,33 @@ describe('a server build', () => {
 			)
 			expect(text).toContain('Only the server renders these modules')
 		})
+
+	test('stops for a client environment of another name too', async () => {
+		const files = {
+			'card.ts': CARD,
+			'client.ts': `${SHEET}console.log('no card here')`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		}
+		for (const order of [
+			['client', 'ssr'],
+			['ssr', 'client'],
+		] as const)
+			expect(await failure(both(files, order, 'web'))).toContain(
+				'Only the server renders these modules',
+			)
+	})
+
+	test('is not compared with what the client was before an edit', async () => {
+		await using app = await project({
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		})
+		await rounds(app, ['client', 'ssr'])
+		await app.write({ 'card.ts': CARD.replace('red', 'blue') })
+		const { client } = await rounds(app, ['client', 'ssr'])
+		expect(sheets(client).map(body).join('')).toMatch(/color:(?:blue|#00f)/)
+	})
 
 	// A package can be another module on the server, and the constant with it.
 	test('stops when a variable has another value there', async () => {

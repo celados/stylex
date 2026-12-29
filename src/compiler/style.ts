@@ -1,3 +1,4 @@
+import type { Type, VariableTypes } from './globals.ts'
 import type { Rule } from './rule.ts'
 
 import {
@@ -14,12 +15,12 @@ import {
 import { StylexError } from './error.ts'
 import { hash } from './hash.ts'
 import { mergeKey, property, styleKey } from './properties.ts'
-import { cssValue, QUOTED } from './value.ts'
+import { type Chain, cssValue, NAMES_PROPERTIES, QUOTED } from './value.ts'
 
 /** Declarations in ascending preference, from `stylex.firstThatWorks`. */
 export class Fallbacks {
-	readonly values: readonly (string | number)[]
-	constructor(values: readonly (string | number)[]) {
+	readonly values: readonly (string | number | Chain)[]
+	constructor(values: readonly (string | number | Chain)[]) {
 		this.values = values
 	}
 }
@@ -44,7 +45,7 @@ export type RawStyle = { readonly [key: string]: StyleValue }
 /** One class. `dynamic` names the runtime value whose absence drops it. */
 export type Atom = {
 	className: string
-	dynamic?: { index: number; variable: string; key: string }
+	dynamic?: { index: number; variable: string; unit: string }
 }
 /** Merge key → its classes; an empty list unsets what earlier styles set. */
 export type Style = Map<string, Atom[]>
@@ -55,12 +56,31 @@ type Placed = {
 	weight: number
 	conditions: Condition[]
 	order: number
+	/** What its text means depends on whether the variable is registered. */
+	isPlain: boolean
+}
+
+export const NUMBER = /^[+-]?[\d.]+(?:e[+-]?\d+)?$/i
+/** The unit slot of a value that names properties; the runtime writes them as CSS does. */
+const PROPERTY_NAMES = '-'
+/** The unit slot of what takes no number. */
+const NO_NUMBER = '!'
+
+function slotUnit(key: string, type: Type | undefined): string {
+	if (type) return type.unit ?? NO_NUMBER
+	if (NAMES_PROPERTIES.has(key)) return PROPERTY_NAMES
+	const { unit } = property(key)
+	return unit === 'invalid' ? NO_NUMBER : unit === 'none' ? '' : unit
 }
 
 /** Compiles one namespace of `stylex.create`, handing each rule it needs to `emit`. */
-export function compileStyle(raw: RawStyle, emit: (rule: Rule) => void): Style {
+export function compileStyle(
+	raw: RawStyle,
+	types: VariableTypes,
+	emit: (rule: Rule) => void,
+): Style {
 	const style: Style = new Map()
-	block(raw, [], '', style, emit)
+	block(raw, [], '', style, types, emit)
 	return style
 }
 
@@ -69,6 +89,7 @@ function block(
 	path: string[],
 	prefix: string,
 	style: Style,
+	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): void {
 	for (const [authored, value] of Object.entries(raw)) {
@@ -85,16 +106,20 @@ function block(
 				value instanceof Dynamic
 			)
 				throw new StylexError(`\`${key}\` must be an object of styles.`)
-			block(value, [...path, key], `${prefix}${key}_`, style, emit)
+			block(value, [...path, key], `${prefix}${key}_`, style, types, emit)
 			continue
 		}
+		// Before its value is looked at: a misspelt or refused property is no better unset.
+		property(key)
 		const name = mergeKey(key)
+		// Named through its group, `[vars.size]`, a variable takes values of its type.
+		const type = key === authored ? undefined : types.get(key)
 		const leaves = collect(key, value, path)
 		const outer = path.reduce((sum, at) => sum + condition(at).weight, 0)
 		const mergedKey = prefix + name
 		// The later spelling of one key wins, in its place, as in an object literal.
 		style.delete(mergedKey)
-		style.set(mergedKey, atoms(name, leaves, outer, emit))
+		style.set(mergedKey, atoms(name, leaves, outer, type, emit))
 	}
 }
 
@@ -128,6 +153,7 @@ function atoms(
 	key: string,
 	leaves: Leaves,
 	outer: number,
+	type: Type | undefined,
 	emit: (rule: Rule) => void,
 ): Atom[] {
 	const out: Atom[] = []
@@ -140,9 +166,9 @@ function atoms(
 				throw new StylexError(
 					`\`${key}\` cannot depend on a parameter; read it from an attribute with attr().`,
 				)
-			const variable = `--x-${path.length ? hash([...path, key].join('_')) : key}`
+			const variable = `--x-${path.length || type ? hash([type?.syntax, ...path, key].join('_')) : key}`
 			css = `var(${variable})`
-			dynamic = { index: value.index, variable, key }
+			dynamic = { index: value.index, variable, unit: slotUnit(key, type) }
 			// A pseudo-element reads the variable off its element, so there it has to inherit.
 			const inherits = path.some(
 				(at) => condition(at).kind === 'pseudo-element',
@@ -155,12 +181,13 @@ function atoms(
 			})
 		} else if (value instanceof Fallbacks)
 			css = value.values
-				.map((v) => cssValue(key, v))
+				.map((v) => cssValue(key, v, type))
 				.join(`;${property(key).name}:`)
-		else css = cssValue(key, value)
+		else css = cssValue(key, value, type)
 		const conditions = path.map(condition)
 		const weight = outer + own
-		const place: Placed = { css, weight, conditions, order: 0 }
+		const isPlain = key.startsWith('--') && (dynamic ? !type : NUMBER.test(css))
+		const place: Placed = { css, weight, conditions, order: 0, isPlain }
 		for (const earlier of placed)
 			if (ties(earlier, place))
 				place.order = Math.max(place.order, earlier.order + 1)
@@ -192,7 +219,7 @@ const byText = (a: Condition, b: Condition): number =>
 const compiled = new Map<string, Rule>()
 
 function atom(key: string, place: Placed, emit: (rule: Rule) => void): string {
-	const { conditions, css, order, weight } = place
+	const { conditions, css, isPlain, order, weight } = place
 	const { name, rank } = property(key)
 	const classes = conditions
 		.filter((c) => c.kind === 'pseudo-class')
@@ -223,6 +250,7 @@ function atom(key: string, place: Placed, emit: (rule: Rule) => void): string {
 			),
 			priority: rank * RANK + weight + order / 10_000,
 			property: name,
+			...(isPlain && { plain: [[name, css]] }),
 		}
 		compiled.set(id, rule)
 	}

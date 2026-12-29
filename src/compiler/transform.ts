@@ -5,13 +5,15 @@ import MagicString, { type SourceMap } from 'magic-string'
 import type { Rule } from './rule.ts'
 
 import { merge } from '../merge.ts'
-import { locate, StylexError } from './error.ts'
+import { locate, MissingStyle, StylexError } from './error.ts'
 import {
 	type DynamicStyle,
 	type Evaluated,
 	Evaluator,
+	isDeclared,
 	isPlain,
 	Marker,
+	mentions,
 	type Program,
 	Styles,
 	Theme,
@@ -19,10 +21,9 @@ import {
 } from './evaluate.ts'
 import { Typed, VarGroup } from './globals.ts'
 import { apiName, eachChild, type Module, rootName, unwrap } from './module.ts'
-import { property } from './properties.ts'
+import { references } from './references.ts'
 import { isFunction, mayHoist, scopeNames } from './scope.ts'
 import { Fallbacks, type Style } from './style.ts'
-import { NAMES_PROPERTIES } from './value.ts'
 
 export type Transformed = {
 	code: string
@@ -50,10 +51,6 @@ const RUNTIME = new Set(['props'])
 // Read inside another call; on its own it is only an argument that call has not seen.
 const ARGUMENT = /^(?:when\.|types\.|firstThatWorks$)/
 const HELPER = '__stylexDynamic'
-/** The unit slot of a value that names properties; the runtime writes them as CSS does. */
-const PROPERTY_NAMES = '-'
-/** The unit slot of a property that takes no number. */
-const NO_NUMBER = '!'
 
 export function transformModule(
 	program: Program,
@@ -134,18 +131,22 @@ function keepImports(
 	compiled: readonly Site[],
 	code: MagicString,
 ): void {
-	const used = new Set<string>()
-	const visit = (node: Node): void => {
-		if (node.type === 'Identifier') used.add(node.name)
-		eachChild(node, visit)
-	}
-	for (const { call } of compiled) visit(call)
+	if (compiled.length === 0) return
+	const refs = references(module)
+	const isUsed = (name: string) =>
+		refs
+			.of(name)
+			.some((node) =>
+				compiled.some(
+					({ call }) => call.start <= node.start && node.end <= call.end,
+				),
+			)
 	for (const statement of module.program.body)
 		if (
 			statement.type === 'ImportDeclaration' &&
 			statement.specifiers.some(({ local }) => {
 				const binding = module.bindings.get(local.name)
-				return binding?.kind === 'import' && used.has(local.name)
+				return binding?.kind === 'import' && isUsed(local.name)
 			})
 		)
 			code.appendLeft(
@@ -315,27 +316,45 @@ function fold(
 
 /** A style named in `props()` that its styles do not have: at run time it would just be absent. */
 function refuseMissing(evaluator: Evaluator, module: Module, site: Site): void {
+	const read = (node: Node) =>
+		attempt(() =>
+			evaluator.collect(module, () =>
+				evaluator.expression(node, { module, locals: undefined }),
+			),
+		)
 	const visit = (node: Node): void => {
 		if (isFunction(node)) return
-		if (
-			node.type === 'MemberExpression' &&
-			(!node.computed || unwrap(node.property).type === 'Literal') &&
-			isFixed(module, node.object)
-		) {
-			const root = rootName(node.object)
-			if (root && !site.hidden.has(root) && module.bindings.has(root)) {
-				const styles = attempt(() =>
-					evaluator.collect(module, () =>
-						evaluator.expression(node.object, { module, locals: undefined }),
-					),
-				)
-				if (styles?.value instanceof Styles) {
-					evaluator.expression(node, { module, locals: undefined })
-					return
-				}
-			}
+		if (node.type === 'Identifier') {
+			// `const last = styles.last`: the mistake is there, and shows here.
+			const binding = site.hidden.has(node.name)
+				? undefined
+				: module.bindings.get(node.name)
+			if (
+				binding?.kind === 'value' &&
+				unwrap(binding.init).type === 'MemberExpression'
+			)
+				read(node)
+			return
 		}
-		eachChild(node, visit)
+		if (node.type === 'MemberExpression') {
+			const root = rootName(node.object)
+			const isKnown =
+				isFixed(module, node.object) &&
+				root !== undefined &&
+				!site.hidden.has(root) &&
+				module.bindings.has(root) &&
+				!(node.computed && mentions(node.property, site.hidden))
+			// A key only the running program knows is left to it.
+			if (isKnown && read(node.object)?.value instanceof Styles) read(node)
+		}
+		eachChild(node, (child) => {
+			if (
+				node.type !== 'MemberExpression' ||
+				child !== node.property ||
+				node.computed
+			)
+				visit(child)
+		})
 	}
 	for (const argument of site.call.arguments) visit(argument)
 }
@@ -356,7 +375,8 @@ function attempt<T>(run: () => T): T | undefined {
 	try {
 		return run()
 	} catch (error) {
-		if (error instanceof Unresolved) throw error
+		if (error instanceof Unresolved || error instanceof MissingStyle)
+			throw error
 		if (error instanceof StylexError) return undefined
 		throw error
 	}
@@ -392,21 +412,30 @@ function literal(module: Module, value: unknown, helper: string): string {
 					: styleObject(entry),
 			]),
 		)
-	if (value instanceof Fallbacks || value instanceof Typed) return 'undefined'
+	if (value instanceof Fallbacks || value instanceof Typed) return 'void 0'
 	return data(value)
 }
 
 /** A constant as source text. `JSON.stringify` would drop or change what it does not know. */
 function data(value: unknown): string {
 	if (typeof value === 'string') return JSON.stringify(value)
-	if (typeof value === 'number') return Object.is(value, -0) ? '-0' : `${value}`
-	if (value === null || value === undefined || typeof value === 'boolean')
-		return `${value}`
-	if (Array.isArray(value)) return `[${value.map(data).join(', ')}]`
+	// As operators: a module can have a name `undefined`, `NaN` or `Infinity` of its own.
+	if (value === undefined) return 'void 0'
+	if (typeof value === 'number') {
+		if (Number.isNaN(value)) return '(0 / 0)'
+		if (!Number.isFinite(value)) return value > 0 ? '(1 / 0)' : '(-1 / 0)'
+		return Object.is(value, -0) ? '-0' : `${value}`
+	}
+	if (value === null || typeof value === 'boolean') return `${value}`
+	const frozen = (text: string) =>
+		isDeclared(value) ? `/* @__PURE__ */ Object.freeze(${text})` : text
+	if (Array.isArray(value)) return frozen(`[${value.map(data).join(', ')}]`)
 	if (isPlain(value))
-		return `({ ${Object.entries(value)
-			.map(([key, inner]) => `${JSON.stringify(key)}: ${data(inner)}`)
-			.join(', ')} })`
+		return frozen(
+			`({ ${Object.entries(value)
+				.map(([key, inner]) => `${JSON.stringify(key)}: ${data(inner)}`)
+				.join(', ')} })`,
+		)
 	throw new StylexError('This constant holds what has no run-time value.')
 }
 
@@ -451,7 +480,7 @@ function dynamicFunction(
 						name,
 						dynamic.variable,
 						dynamic.index,
-						slotUnit(dynamic.key),
+						dynamic.unit,
 					]),
 				)
 	const params = module.code.slice(fn.start, fn.body.start)
@@ -459,10 +488,4 @@ function dynamicFunction(
 		(node) => `(${module.code.slice(node.start, node.end)})`,
 	)
 	return `${params}${helper}(${styleObject(style)}, [${slots.join(', ')}], [${values.join(', ')}])`
-}
-
-function slotUnit(key: string): string {
-	if (NAMES_PROPERTIES.has(key)) return PROPERTY_NAMES
-	const { unit } = property(key)
-	return unit === 'invalid' ? NO_NUMBER : unit === 'none' ? '' : unit
 }

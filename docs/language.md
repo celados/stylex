@@ -84,13 +84,16 @@ and needs a `default`.
 A value reaches the sheet as written, except:
 
 - whitespace is collapsed;
-- a number gets `px`, or `ms` for a time, unless the property takes plain numbers. A variable takes
-  the unit of its type: `stylex.types.length` gives one `px`, an unregistered one stays plain;
+- a number gets `px`, or `ms` for a time, unless the property takes plain numbers. A variable named
+  through its group, `[vars.size]: 20`, takes it as its type writes it (`stylex.types.length`: `px`);
+  one without a type, or named by itself (`'--size': 20`), stays plain. A plain number for a
+  variable that turns out to be registered as something else stops the build;
 - `transitionProperty` and `willChange` take camelCase names;
 - `content` and `hyphenateCharacter` get the quotes they need.
 
 `stylex.firstThatWorks(best, …, safest)` is the only way to write fallbacks. A browser accepts a
-value with `var()` before it knows the variable, so only one more value can follow it.
+value with `var()` before it knows the variable, so only one more value can follow it. That one is
+written as the property takes it, quotes and units included.
 
 `stylex.types.*` registers a variable's type, so the browser can animate it. A browser ignores
 registrations inside a shadow root: there (`shadowRoot: true`) such a variable works and does not
@@ -104,9 +107,16 @@ where the running program would throw. An import keeps its place and its side ef
 only styles used it.
 
 Constants are followed through imports, `export *`, small functions, `map`, `join`, `slice` and
-`Array.from({ length }, fn)`. What cannot be followed is refused, a constant that is changed after
-its declaration included: under its own name, another one, or as an argument. The one change the
-compiler cannot see is by code of another module, or by a function it is handed to from one.
+`Array.from({ length }, fn)`. What cannot be followed is refused.
+
+An object or array is read only when its module provably leaves it as declared. The compiler
+follows it through other names, containers, arguments and results; where it is written to, or goes
+where it cannot be followed (another module's function, a method it does not know), the build stops
+and names the place. `stylex.defineConsts()` is the way to say that nothing changes it: it returns a
+frozen copy, so whatever tries throws.
+
+Two things are not seen: another module writing into a constant it imports, and code that changes
+what `create`, `defineVars` or `createTheme` returned through another name.
 
 ## Dynamic styles
 
@@ -124,9 +134,10 @@ left out.
 ## What is refused
 
 The build stops, with the file and position, where an outcome would be a guess: an unknown or
-kebab-case property; a shorthand of unrelated parts (`border`, `background`, `animation`, `all`);
+kebab-case property, unset with `null` or not; a shorthand of unrelated parts (`border`,
+`background`, `animation`, `all`);
 `pageBreak*`, whose keywords mean something else than `break*`; a pseudo-class or pseudo-element the
-compiler does not know, which a browser would drop without a word;
-`!important`; an array, a boolean or `undefined` as a value; a definition that depends on something
+compiler does not know, at any depth, which a browser would drop without a word;
+`!important`; a comment in a value; a theme's value of another type than its variable; an array, a boolean or `undefined` as a value; a definition that depends on something
 unknown when compiling, or on a constant the module changes; a definition that is not at the top
-level of a module; a key that does not exist in the styles it is read from.
+level of a module; a key that does not exist in the styles it is read from, when the key is known.

@@ -259,3 +259,35 @@ test('a module that imports the entry back is neither lost nor left behind', asy
 		await server.close()
 	}
 }, 60_000)
+
+test('a page whose entry changes keeps nothing of the old one', async () => {
+	await using app = await project({ ...APP, 'next.ts': MAIN('') })
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('#card').waitFor({ state: 'attached' })
+		expect((await look(page)).color).toBe('rgb(255, 0, 0)')
+		const html = await Bun.file(`${app.root}/index.html`).text()
+		await app.write({ 'index.html': html.replace('/main.ts', '/next.ts') })
+		await page.waitForFunction(
+			() => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === 'rgb(0, 128, 0)'
+			},
+			undefined,
+			{ timeout: 5000 },
+		)
+		await page.reload()
+		await page.locator('#card').waitFor({ state: 'attached' })
+		await Bun.sleep(300)
+		expect((await look(page)).color).toBe('rgb(0, 128, 0)')
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 30_000)

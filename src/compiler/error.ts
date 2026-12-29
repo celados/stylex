@@ -29,3 +29,6 @@ export function locate<T>(
 		throw error
 	}
 }
+
+/** A style read from styles that do not have it: always a mistake, never a run-time choice. */
+export class MissingStyle extends StylexError {}

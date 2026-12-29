@@ -6,11 +6,10 @@
 export type Value = string | number | null | { [condition: string]: Value }
 export type Styles = { [key: string]: Value | { [key: string]: Value } }
 
-/** Which conditions hold for the element, its marked ancestor and its marked earlier sibling. */
-export type State = {
-	self: ReadonlySet<string>
-	parent: ReadonlySet<string>
-	sibling: ReadonlySet<string>
+/** The element, and the marked ones around it: siblings before and after it, and one inside. */
+export const PLACES = ['parent', 'before', 'self', 'child', 'after'] as const
+/** Which conditions hold where. */
+export type State = Record<(typeof PLACES)[number], ReadonlySet<string>> & {
 	wide: boolean
 	/** Whether the variables' theme class is on the parent. */
 	themed: boolean
@@ -53,13 +52,20 @@ const WEIGHTS: Record<string, number> = {
 	[WIDE]: 200,
 }
 
+const AROUND: Record<string, number> = {
+	parent: 10,
+	child: 15,
+	beside: 20,
+	before: 30,
+	after: 40,
+}
+
 function weight(condition: string): number {
 	const known = WEIGHTS[condition]
 	if (known !== undefined) return known
-	const parent = /^parent(:.+)$/.exec(condition)?.[1]
-	if (parent) return 10 + (WEIGHTS[parent] ?? Number.NaN) / 100
-	const sibling = /^sibling(:.+)$/.exec(condition)?.[1]
-	if (sibling) return 30 + (WEIGHTS[sibling] ?? Number.NaN) / 100
+	const [, place = '', state = ''] = /^([a-z]+)(:.+)$/.exec(condition) ?? []
+	const own = AROUND[place]
+	if (own !== undefined) return own + (WEIGHTS[state] ?? Number.NaN) / 100
 	throw new Error(`the model has no weight for ${condition}`)
 }
 
@@ -92,11 +98,11 @@ function holds(condition: string, state: State): boolean {
 	if (condition === WIDE) return state.wide
 	if (condition === WIDER || condition === TIGHT || condition === SUPPORTED)
 		return true
-	if (condition.startsWith('parent'))
-		return matches(condition.slice(6), state.parent)
-	if (condition.startsWith('sibling'))
-		return matches(condition.slice(7), state.sibling)
-	return matches(condition, state.self)
+	const [, place = '', of = ''] = /^([a-z]+)(:.+)$/.exec(condition) ?? []
+	if (place === 'beside')
+		return matches(of, state.before) || matches(of, state.after)
+	const at = PLACES.find((one) => one === place)
+	return at ? matches(of, state[at]) : matches(condition, state.self)
 }
 
 type Branch = { on: string[]; weight: number; value: string | number }

@@ -6,7 +6,7 @@ import type {
 	ViteDevServer,
 } from 'vite'
 
-import { realpathSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -67,8 +67,38 @@ type VitestHook = {
 }
 
 // The client and server builds of an app may run in separate plugin instances.
-type Built = { entries: Entries; onServer: boolean }
+type Built = {
+	entries: Entries
+	onServer: boolean
+	/** The files it was made from, as they were. */
+	stamps: ReadonlyMap<string, string>
+}
 const built = new Map<string, Map<string, Built>>()
+
+/** What each environment of the app built last, without what was built from older files. */
+function projectOf(root: string): Map<string, Built> {
+	let project = built.get(root)
+	if (!project) built.set(root, (project = new Map()))
+	for (const [name, { stamps }] of project)
+		if ([...stamps].some(([file, stamp]) => stampOf(file) !== stamp))
+			project.delete(name)
+	return project
+}
+
+function stampsOf(entries: Entries): ReadonlyMap<string, string> {
+	const files = new Set(
+		[...entries].flatMap(([id, entry]) => [strip(id), ...entry.files]),
+	)
+	return new Map([...files].map((file) => [file, stampOf(file)]))
+}
+
+function stampOf(file: string): string {
+	const stat = statSync(file, { throwIfNoEntry: false })
+	return stat ? `${stat.mtimeMs} ${stat.size}` : ''
+}
+
+const clientsOf = (project: ReadonlyMap<string, Built>): Built[] =>
+	[...project.values()].filter((one) => !one.onServer)
 
 /**
  * Compiles StyleX and serves the program's one stylesheet as `@stylexjs/stylex/sheet.css`, which
@@ -213,6 +243,18 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 
 		async hotUpdate(update) {
 			const { file, modules, type } = update
+			if (
+				/\.html?$/.test(file) &&
+				this.environment.config.consumer === 'client'
+			) {
+				// Which modules a page starts from may have changed: every page is read afresh.
+				entriesOf(this.environment.name).clear()
+				first(this.environment).clear()
+				this.environment.moduleGraph.invalidateAll()
+				sheet?.changed()
+				this.environment.hot.send({ type: 'full-reload', path: '*' })
+				return undefined
+			}
 			if (!SOURCE.test(file)) return undefined
 			const compiler = compilerOf(this.environment.name)
 			compiler.forget(file)
@@ -265,15 +307,14 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 				if (!building) return
 				const own = current(entriesOf(this.environment.name), this)
 				const onServer = this.environment.config.consumer === 'server'
-				const project = built.get(root) ?? new Map<string, Built>()
-				project.set(this.environment.name, { entries: own, onServer })
-				built.set(root, project)
+				const project = projectOf(root)
+				project.set(this.environment.name, {
+					entries: own,
+					onServer,
+					stamps: stampsOf(own),
+				})
 				// A server's pages link what the client build wrote, and that one was checked.
-				const linked = onServer && project.has('client')
-				const { meta } = this
-				const apart = uncovered(project)
-				// A watching build may hold the other environment's previous pass.
-				if (apart && meta.watchMode) this.warn(apart)
+				const linked = onServer && clientsOf(project).length > 0
 				const problem =
 					(linked ? undefined : unlinked(bundle, own)) ??
 					incomplete(
@@ -281,7 +322,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 						sheetEntries(this.environment.name, this),
 						onServer,
 					) ??
-					(meta.watchMode ? undefined : apart)
+					uncovered(project)
 				if (problem) this.error(problem)
 			},
 		},
@@ -292,8 +333,8 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 	function sheetEntries(name: string, context: Rollup.PluginContext): Entry[] {
 		const own = [...current(entriesOf(name), context).values()]
 		if (context.environment.config.consumer === 'client') return own
-		const client = built.get(root)?.get('client')?.entries
-		return client ? [...client.values()] : own
+		const [client] = clientsOf(projectOf(root))
+		return client ? [...client.entries.values()] : own
 	}
 }
 
@@ -538,8 +579,25 @@ function incomplete(
  * names, saying the same. Whichever build ends last compares them.
  */
 function uncovered(project: ReadonlyMap<string, Built>): string | undefined {
-	const client = project.get('client')?.entries
-	if (!client) return undefined
+	const clients = clientsOf(project)
+	for (const server of project.values()) {
+		if (!server.onServer) continue
+		// Which client's sheet its pages link is not known; one of them has to do.
+		let least: string | undefined
+		for (const client of clients) {
+			const problem = lacks(client.entries, server.entries)
+			if (problem === undefined) {
+				least = undefined
+				break
+			}
+			least ??= problem
+		}
+		if (least) return least
+	}
+	return undefined
+}
+
+function lacks(client: Entries, server: Entries): string | undefined {
 	const known = new Map(
 		[...client.values()].flatMap((entry) =>
 			entry.rules.map((rule) => [rule.key, rule.css] as const),
@@ -547,12 +605,10 @@ function uncovered(project: ReadonlyMap<string, Built>): string | undefined {
 	)
 	const missing = new Set<string>()
 	const different = new Set<string>()
-	for (const { entries, onServer } of project.values())
-		if (onServer)
-			for (const [id, { rules }] of entries)
-				for (const { css, key } of rules)
-					if (!known.has(key)) missing.add(id)
-					else if (known.get(key) !== css) different.add(id)
+	for (const [id, { rules }] of server)
+		for (const { css, key } of rules)
+			if (!known.has(key)) missing.add(id)
+			else if (known.get(key) !== css) different.add(id)
 	if (missing.size > 0)
 		return `Only the server renders these modules, so the page's stylesheet lacks their styles: ${[...missing].join(', ')}. Import them from the client too.`
 	if (different.size > 0)

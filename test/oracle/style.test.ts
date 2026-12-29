@@ -1,10 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { type Browser, chromium } from 'playwright'
 
-import type { State } from './model.ts'
-
 import { compare, type Result } from './compare.ts'
 import { type Case, generate, random, VARS } from './generate.ts'
+import { PLACES, type State } from './model.ts'
 import { build, type Program } from './program.ts'
 
 const CASES = 150
@@ -32,11 +31,21 @@ function states(seed: number, count: number): State[] {
 		new Set(names.filter(() => next() < 0.4))
 	const none = new Set<string>()
 	return [
-		{ self: none, parent: none, sibling: none, wide: false, themed: false },
+		{
+			self: none,
+			parent: none,
+			before: none,
+			after: none,
+			child: none,
+			wide: false,
+			themed: false,
+		},
 		...Array.from({ length: count }, (_, i) => ({
 			self: some(SELF),
 			parent: some(['hover', 'focus', 'a']),
-			sibling: some(['hover', 'a']),
+			before: some(['hover', 'a']),
+			after: some(['hover', 'a']),
+			child: some(['hover', 'a']),
 			wide: i % 2 === 0,
 			themed: i % 3 === 0,
 		})),
@@ -107,7 +116,7 @@ async function check(seed: number, path: 'folded' | 'merged'): Promise<void> {
 	if (first && failing) {
 		const small = await shrink(failing, first.state)
 		throw new Error(
-			`${result.differences.length} of ${CASES} cases differ (seed ${seed}, ${path}).\n${JSON.stringify(small)}\nself ${[...first.state.self].join(' ')}; parent ${[...first.state.parent].join(' ')}; sibling ${[...first.state.sibling].join(' ')}; wide ${first.state.wide}; themed ${first.state.themed}\n${first.lines.slice(0, 6).join('\n')}`,
+			`${result.differences.length} of ${CASES} cases differ (seed ${seed}, ${path}).\n${JSON.stringify(small)}\n${PLACES.map((place) => `${place} ${[...first.state[place]].join(' ')}`).join('; ')}; wide ${first.state.wide}; themed ${first.state.themed}\n${first.lines.slice(0, 6).join('\n')}`,
 		)
 	}
 	expect(result.leaks).toEqual([])
@@ -152,6 +161,11 @@ describe('the check notices', () => {
 			p.css.replace(/^\.x\w+,\.x\w+:root\{[^}]*\}$/m, ''),
 		'a pseudo-element on its element': (p) => p.css.replaceAll('::before', ''),
 		'a sibling taken for a parent': (p) => p.css.replaceAll(' ~ *)', ' *)'),
+		'a later sibling taken for an earlier one': (p) =>
+			p.css.replace(/:where\(:has\(~ (\S+)\)\)/g, ':where($1 ~ *)'),
+		'only the siblings before': (p) =>
+			p.css.replaceAll(/, :has\(~ [^)]*\)+/g, ')'),
+		'a child nobody looks for': (p) => p.css.replaceAll(':has(.', ':has(> .no'),
 	}
 	for (const [name, fault] of Object.entries(faults))
 		test.concurrent(
