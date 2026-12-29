@@ -360,6 +360,11 @@ show('apart', on(s.red), on(s.wide))
 show('same', on(s.red), on(s.red))
 show('static', on(s.red), on(s.green))
 setTimeout(() => show('dynamic', on(s.wide), on(s.size(9))), 300)
+show('brief', on(s.red), on(s.green))
+setTimeout(() => document.querySelector('[data-slot=brief]').remove(), 20)
+setTimeout(() => import('./late.ts').then(({ late }) => show('late', on(late.a), on(late.b))), 600)
+`,
+		'late.ts': `${S}export const late = stylex.create({ a: { opacity: 0.25 }, b: { opacity: 0.75 } })
 `,
 	})
 	const server = await createServer({
@@ -374,15 +379,17 @@ setTimeout(() => show('dynamic', on(s.wide), on(s.size(9))), 300)
 	try {
 		await server.listen()
 		await page.goto(server.resolvedUrls?.local[0] ?? '')
-		await page.locator('[data-slot=dynamic]').waitFor({ state: 'attached' })
-		await Bun.sleep(300)
+		await page.locator('[data-slot=late]').waitFor({ state: 'attached' })
+		await Bun.sleep(1000)
 		expect(
 			errors.map((text) =>
 				/<div data-slot="(\w+)">.*set (`\w+`)\./.exec(text)?.slice(1),
 			),
 		).toEqual([
 			['static', '`color`'],
+			['brief', '`color`'],
 			['dynamic', '`width`'],
+			['late', '`opacity`'],
 		])
 	} finally {
 		await page.close()
