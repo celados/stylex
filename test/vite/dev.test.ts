@@ -347,6 +347,8 @@ ${S}const s = stylex.create({
 	green: { color: 'green' },
 	wide: { width: 5 },
 	size: (width) => ({ width }),
+	clear: { opacity: { default: 0.5, ':focus': 1 } },
+	hidden: { opacity: { default: 0, ':hover': 0.9 } },
 })
 const show = (id, ...results) => {
 	const box = document.createElement('div')
@@ -360,11 +362,16 @@ show('apart', on(s.red), on(s.wide))
 show('same', on(s.red), on(s.red))
 show('static', on(s.red), on(s.green))
 setTimeout(() => show('dynamic', on(s.wide), on(s.size(9))), 300)
-show('brief', on(s.red), on(s.green))
+show('brief', on(s.green), on(s.red))
 setTimeout(() => document.querySelector('[data-slot=brief]').remove(), 20)
-setTimeout(() => import('./late.ts').then(({ late }) => show('late', on(late.a), on(late.b))), 600)
+setTimeout(() => import('./late.ts').then(({ late }) => {
+	show('late', on(late.a), on(late.b))
+	show('mixed', on(late.mixed))
+}), 600)
 `,
-		'late.ts': `${S}export const late = stylex.create({ a: { opacity: 0.25 }, b: { opacity: 0.75 } })
+		'late.ts': `${S}export const late = stylex.create({ a: { opacity: 0.25 }, b: { opacity: 0.75 },
+	// Both classes are known from styles that are never together.
+	mixed: { opacity: { default: 0.5, ':hover': 0.9 } } })
 `,
 	})
 	const server = await createServer({
@@ -379,8 +386,8 @@ setTimeout(() => import('./late.ts').then(({ late }) => show('late', on(late.a),
 	try {
 		await server.listen()
 		await page.goto(server.resolvedUrls?.local[0] ?? '')
-		await page.locator('[data-slot=late]').waitFor({ state: 'attached' })
-		await Bun.sleep(1000)
+		await page.locator('[data-slot=mixed]').waitFor({ state: 'attached' })
+		await Bun.sleep(500)
 		expect(
 			errors.map((text) =>
 				/<div data-slot="(\w+)">.*set (`\w+`)\./.exec(text)?.slice(1),
