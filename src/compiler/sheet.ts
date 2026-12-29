@@ -1,4 +1,4 @@
-import type { Rule, VariableNumber } from './rule.ts'
+import type { Rule, VariableValue } from './rule.ts'
 
 import { RANK } from './condition.ts'
 import { StylexError } from './error.ts'
@@ -22,12 +22,12 @@ const text = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
  */
 function misfits(rules: Iterable<Rule>): void {
 	const types = new Map<string, string>()
-	const numbers: VariableNumber[] = []
+	const values: VariableValue[] = []
 	for (const rule of rules) {
 		if (rule.registers) types.set(rule.key.slice(1), rule.registers)
-		numbers.push(...(rule.numbers ?? []))
+		values.push(...(rule.values ?? []))
 	}
-	for (const [name, value] of numbers) {
+	for (const [name, value] of values) {
 		const syntax = types.get(name)
 		if (syntax === undefined) continue
 		if (value === undefined ? syntax === '<number>' : fits(syntax, value))

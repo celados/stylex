@@ -1,4 +1,4 @@
-import type { Rule, VariableNumber } from './rule.ts'
+import type { Rule, VariableValue } from './rule.ts'
 
 import { branches, type Leaf } from './condition.ts'
 import { StylexError } from './error.ts'
@@ -10,7 +10,7 @@ import {
 	checked,
 	cssValue,
 	fits,
-	numbersOf,
+	valuesOf,
 	typedNumber,
 } from './value.ts'
 
@@ -49,7 +49,12 @@ const px: Pick<Type, 'number' | 'unit'> = {
 	unit: 'px',
 }
 const TYPES: Record<string, Type> = {
-	angle: { syntax: '<angle>', initial: '0deg', number: zero('deg') },
+	angle: {
+		syntax: '<angle>',
+		initial: '0deg',
+		number: zero('deg'),
+		unit: '0deg',
+	},
 	color: { syntax: '<color>', initial: '#0000' },
 	image: { syntax: '<image>', initial: 'linear-gradient(#0000,#0000)' },
 	integer: {
@@ -72,7 +77,7 @@ const TYPES: Record<string, Type> = {
 		unit: '%',
 	},
 	resolution: { syntax: '<resolution>', initial: '1dppx' },
-	time: { syntax: '<time>', initial: '0s', number: zero('s') },
+	time: { syntax: '<time>', initial: '0s', number: zero('s'), unit: '0s' },
 	transformFunction: { syntax: '<transform-function>', initial: 'scale(1)' },
 	transformList: { syntax: '<transform-list>', initial: 'scale(1)' },
 	url: { syntax: '<url>', initial: 'url("")' },
@@ -125,7 +130,7 @@ type Declarations = Map<
 		order: number
 		atRules: string[]
 		css: string[]
-		numbers: VariableNumber[]
+		values: VariableValue[]
 	}
 >
 
@@ -141,9 +146,9 @@ function declare(name: string, value: unknown, into: Declarations): void {
 		.entries()) {
 		const atRules = leaf.path.toSorted()
 		const key = [order, ...atRules].join('\0')
-		const group = into.get(key) ?? { order, atRules, css: [], numbers: [] }
+		const group = into.get(key) ?? { order, atRules, css: [], values: [] }
 		group.css.push(`${name}:${leaf.value};`)
-		group.numbers.push(...numbersOf(name, leaf.value))
+		group.values.push(...valuesOf(name, leaf.value))
 		into.set(key, group)
 	}
 }
@@ -200,12 +205,12 @@ function valueRules(
 	declarations: Declarations,
 	base: number,
 ): Rule[] {
-	return [...declarations.values()].map(({ atRules, css, numbers, order }) => ({
+	return [...declarations.values()].map(({ atRules, css, values, order }) => ({
 		key: order ? `${key} ${order} ${atRules.join(' ')}` : key,
 		css: wrap(`${selector}{${css.join('')}}`, atRules),
 		priority: base + order / 1000,
 		property: key,
-		numbers,
+		values,
 	}))
 }
 
@@ -284,7 +289,7 @@ export function createTheme(
 	}
 	const text = JSON.stringify([
 		group.className,
-		[...declarations.values()].map(({ numbers: _, ...rest }) => rest),
+		[...declarations.values()].map(({ values: _, ...rest }) => rest),
 	])
 	const className = `x${hash(text)}`
 	const selector = `.${className},.${className}:root`
@@ -297,7 +302,7 @@ function plainDeclarations(
 	raw: unknown,
 	what: string,
 	types: VariableTypes,
-	numbers: VariableNumber[],
+	given: VariableValue[],
 ): string {
 	return entries(raw, what)
 		.map(([authored, value]) => {
@@ -320,7 +325,7 @@ function plainDeclarations(
 							`\`${authored}\` in ${what} must be a string or a number, got ${describe(v)}.`,
 						)
 					const css = cssValue(key, v, type)
-					numbers.push(...numbersOf(name, css))
+					given.push(...valuesOf(name, css))
 					return `${name}:${css};`
 				})
 				.join('')
@@ -333,18 +338,18 @@ export function keyframes(
 	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
-	const numbers: VariableNumber[] = []
+	const values: VariableValue[] = []
 	const frames = entries(raw, 'stylex.keyframes')
 		.map(([at, frame]) => {
 			if (!/^(?:from|to|[\d.]+%)(?:\s*,\s*(?:from|to|[\d.]+%))*$/.test(at))
 				throw new StylexError(
 					`\`${at}\` is not a keyframe (from, to or a percentage).`,
 				)
-			return `${at}{${plainDeclarations(frame, 'stylex.keyframes', types, numbers)}}`
+			return `${at}{${plainDeclarations(frame, 'stylex.keyframes', types, values)}}`
 		})
 		.join('')
 	const name = `x${hash(`@keyframes${frames}`)}`
-	emit({ ...outside(name, `@keyframes ${name}{${frames}}`), numbers })
+	emit({ ...outside(name, `@keyframes ${name}{${frames}}`), values })
 	return name
 }
 
@@ -353,10 +358,10 @@ export function positionTry(
 	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
-	const numbers: VariableNumber[] = []
-	const css = plainDeclarations(raw, 'stylex.positionTry', types, numbers)
+	const values: VariableValue[] = []
+	const css = plainDeclarations(raw, 'stylex.positionTry', types, values)
 	const name = `--x${hash(`@position-try${css}`)}`
-	emit({ ...outside(name, `@position-try ${name}{${css}}`), numbers })
+	emit({ ...outside(name, `@position-try ${name}{${css}}`), values })
 	return name
 }
 
@@ -367,7 +372,7 @@ export function viewTransitionClass(
 	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
-	const numbers: VariableNumber[] = []
+	const values: VariableValue[] = []
 	const parts = entries(raw, 'stylex.viewTransitionClass').map(
 		([part, styles]) => {
 			if (!PARTS.has(part))
@@ -376,7 +381,7 @@ export function viewTransitionClass(
 				)
 			return [
 				kebab(part),
-				plainDeclarations(styles, 'stylex.viewTransitionClass', types, numbers),
+				plainDeclarations(styles, 'stylex.viewTransitionClass', types, values),
 			] as const
 		},
 	)
@@ -388,7 +393,7 @@ export function viewTransitionClass(
 			.join(''),
 		priority: 0,
 		property: 'view-transition',
-		numbers,
+		values,
 	})
 	return className
 }

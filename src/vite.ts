@@ -6,7 +6,7 @@ import type {
 	ViteDevServer,
 } from 'vite'
 
-import { realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -73,7 +73,12 @@ type VitestHook = {
 }
 
 // The client and server builds of an app may run in separate plugin instances.
-type Built = { entries: Entries; onServer: boolean }
+type Built = {
+	entries: Entries
+	onServer: boolean
+	/** The stylesheets it wrote. */
+	sheets: Set<string>
+}
 const built = new Map<string, Map<string, Built>>()
 
 function projectOf(root: string): Map<string, Built> {
@@ -93,6 +98,16 @@ function stampOf(file: string): string {
 
 const clientsOf = (project: ReadonlyMap<string, Built>): Built[] =>
 	[...project.values()].filter((one) => !one.onServer)
+
+/** What it wrote is no longer there, or another build has written over it. */
+function isGone({ entries, sheets }: Built): boolean {
+	if (sheets.size === 0) return false
+	const css = [...sheets].map((file) =>
+		existsSync(file) ? readFileSync(file, 'utf8') : '',
+	)
+	const rules = [...entries.values()].flatMap((entry) => entry.rules)
+	return absent(rules, css).length > 0 || css.every((text) => text === '')
+}
 
 const isOutdated = ({ entries }: Built): boolean =>
 	[...entries.values()].some(({ stamps }) =>
@@ -333,25 +348,20 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 				const onServer = this.environment.config.consumer === 'server'
 				const name = this.environment.name
 				const project = projectOf(root)
-				project.set(name, { entries: own, onServer })
-				const others = [...project].filter(
-					([other]) => other !== name && names.has(other),
-				)
+				const mine: Built = { entries: own, onServer, sheets: new Set() }
+				project.set(name, mine)
+				const others = [...present(this)].filter(([other]) => other !== name)
 				const isLinked = onServer && others.some(([, one]) => !one.onServer)
-				// One this build made itself is not made again, unless it is watching.
-				const isFinal = (other: string) =>
-					builtHere.has(other) && !this.meta.watchMode
 				builtHere.add(name)
 				const fresh = others.filter(
-					([other, one]) => isFinal(other) || !isOutdated(one),
+					([other, one]) => isFinal(other, this) || !isOutdated(one),
 				)
-				const mine = [name, { entries: own, onServer }] as const
-				const apart = uncovered(new Map([...others, mine]))
+				const apart = uncovered(new Map([...others, [name, mine]]))
 				const problem =
 					// A server's pages link what the client build wrote, and that one was checked.
 					(isLinked ? undefined : unlinked(bundle, own)) ??
 					incomplete(bundle, sheetEntries(name, this), onServer) ??
-					uncovered(new Map([...fresh, mine]))
+					uncovered(new Map([...fresh, [name, mine]]))
 				// Built from files that changed since: right only if that one is built again.
 				if (!problem && apart)
 					this.warn(
@@ -360,16 +370,37 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 				if (problem) this.error(problem)
 			},
 		},
+
+		writeBundle({ dir, file }, bundle) {
+			const mine = projectOf(root).get(this.environment.name)
+			const to = path.resolve(root, dir ?? path.dirname(file ?? ''))
+			if (building && mine)
+				for (const name of sheetFiles(bundle).files)
+					if (name in bundle) mine.sheets.add(path.join(to, name))
+		},
 	}
 	return [main, HANDSHAKE]
+
+	/** One this build made itself is not made again, unless it is watching. */
+	function isFinal(name: string, context: Rollup.PluginContext): boolean {
+		return builtHere.has(name) && !context.meta.watchMode
+	}
+
+	/** The environments of this configuration whose build is still there. */
+	function present(context: Rollup.PluginContext): ReadonlyMap<string, Built> {
+		return new Map(
+			[...projectOf(root)].filter(
+				([name, one]) =>
+					names.has(name) && (isFinal(name, context) || !isGone(one)),
+			),
+		)
+	}
 
 	/** What the environment's sheet holds: a server page links the client's file, so they match. */
 	function sheetEntries(name: string, context: Rollup.PluginContext): Entry[] {
 		const own = [...current(entriesOf(name), context).values()]
 		if (context.environment.config.consumer === 'client') return own
-		const [client] = clientsOf(
-			new Map([...projectOf(root)].filter(([other]) => names.has(other))),
-		)
+		const [client] = clientsOf(present(context))
 		return client ? [...client.entries.values()] : own
 	}
 }
@@ -563,31 +594,52 @@ function unlinked(bundle: Bundle, entries: Entries): string | undefined {
 	return undefined
 }
 
+/** The files the StyleX sheet goes into. */
+function sheetFiles(bundle: Bundle): {
+	files: ReadonlySet<string>
+	/** A chunk has the sheet and names no file for it. */
+	isInlined: boolean
+} {
+	const files = new Set<string>()
+	let isInlined = false
+	for (const chunk of Object.values(bundle)) {
+		if (chunk.type !== 'chunk' || !chunk.moduleIds.some(isSheet)) continue
+		for (const file of chunk.viteMetadata?.importedCss ?? []) files.add(file)
+		isInlined ||= files.size === 0
+	}
+	// `cssCodeSplit: false` writes one file no chunk names.
+	if (files.size === 0 && isInlined)
+		for (const file of Object.keys(bundle))
+			if (file.endsWith('.css')) files.add(file)
+	return { files, isInlined }
+}
+
+/** The classes and variables of the rules that none of the stylesheets has. */
+function absent(rules: readonly Rule[], sheets: readonly string[]): string[] {
+	const words = new Set(
+		sheets.flatMap((css) => [...css.matchAll(/[\w-]+/g)].map(([word]) => word)),
+	)
+	return [
+		...new Set(
+			rules.map((rule) => rule.key.replace(/^@/, '').replace(/ .*$/, '')),
+		),
+	].filter((key) => !words.has(key))
+}
+
 /** Every class and variable the JavaScript names has to be in the file that page loads. */
 function incomplete(
 	bundle: Bundle,
 	entries: readonly Entry[],
 	server: boolean,
 ): string | undefined {
-	const files = new Set<string>()
-	let inlined = false
-	for (const chunk of Object.values(bundle)) {
-		if (chunk.type !== 'chunk') continue
-		if (chunk.code.includes(PLACEHOLDER))
+	for (const chunk of Object.values(bundle))
+		if (chunk.type === 'chunk' && chunk.code.includes(PLACEHOLDER))
 			return 'The StyleX sheet cannot be imported with `?inline` or `?raw`.'
-		if (!chunk.moduleIds.some(isSheet)) continue
-		for (const file of chunk.viteMetadata?.importedCss ?? []) files.add(file)
-		inlined ||= files.size === 0
-	}
-	if (files.size === 0) {
-		if (!inlined) return undefined
-		// `cssCodeSplit: false` writes one file no chunk names.
-		for (const file of Object.keys(bundle))
-			if (file.endsWith('.css')) files.add(file)
-	}
+	const { files, isInlined } = sheetFiles(bundle)
+	if (files.size === 0 && !isInlined) return undefined
 	// A server build names its CSS and by default leaves the writing to the client's.
 	if (server && ![...files].some((file) => file in bundle)) return undefined
-	const words = new Set<string>()
+	const texts: string[] = []
 	for (const file of files) {
 		const asset = bundle[file]
 		if (asset?.type !== 'asset') continue
@@ -597,17 +649,15 @@ function incomplete(
 				: new TextDecoder().decode(asset.source)
 		if (css.includes('stylex-sheet-placeholder'))
 			return `${file} still holds the StyleX placeholder.`
-		for (const [word] of css.matchAll(/[\w-]+/g)) words.add(word)
+		texts.push(css)
 	}
 	if (files.size === 0) return undefined
-	const missing = new Set(
-		entries
-			.flatMap((entry) => entry.rules)
-			.map((rule) => rule.key.replace(/^@/, '').replace(/ .*$/, ''))
-			.filter((key) => !words.has(key)),
+	const missing = absent(
+		entries.flatMap((entry) => entry.rules),
+		texts,
 	)
-	if (missing.size === 0) return undefined
-	return `The written stylesheet (${[...files].join(', ')}) lost ${missing.size} StyleX rules: ${[...missing].slice(0, 5).join(', ')}.`
+	if (missing.length === 0) return undefined
+	return `The written stylesheet (${[...files].join(', ')}) lost ${missing.length} StyleX rules: ${missing.slice(0, 5).join(', ')}.`
 }
 
 /**

@@ -8,11 +8,11 @@ export type Rule = {
 	property: string
 	/** Set on a variable's registration: what its type is. */
 	registers?: string
-	/** Numbers it gives to variables, and `undefined` for a run-time value nobody gave a unit. */
-	numbers?: readonly VariableNumber[]
+	/** What it gives to variables; `undefined` is a run-time value nobody gave a unit. */
+	values?: readonly VariableValue[]
 }
 
-export type VariableNumber = readonly [
+export type VariableValue = readonly [
 	variable: string,
 	value: string | undefined,
 ]

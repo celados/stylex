@@ -88,6 +88,8 @@ A value reaches the sheet as written, except:
   through its group, `[vars.size]: 20`, takes it as its type writes it (`stylex.types.length`: `px`);
   one without a type, or named by itself (`'--size': 20`), stays plain. A plain number for a
   variable that turns out to be registered as something else stops the build;
+- a registered variable takes only what its type can be. A browser drops the rest without a word, so
+  what is visibly of another type (`100% - 10px` or `20dp` for a length) stops the build;
 - `transitionProperty` and `willChange` take camelCase names;
 - `content` and `hyphenateCharacter` get the quotes they need.
 
@@ -114,6 +116,10 @@ running program always has what its styles were compiled from. Whatever writes i
 and then, by whichever name it got hold of it; one written in a statement of the module's own
 (`sizes.big = 3`) already stops the build. What no style reads is left alone.
 
+A function kept in a constant (`const size = from(sizes)`) may remember strings, numbers and
+constants that have a name at the top level. One that keeps an object of its own, which nothing
+could freeze, stops the build.
+
 Only the module that declares an object can freeze it in time. So another module's object is read
 only from a definition: export it from `stylex.defineConsts()`, which returns a frozen copy. Strings
 and numbers can be imported from anywhere.
@@ -127,7 +133,8 @@ returned.
 Every expression runs exactly once, in the order written. `null` or `undefined` declares nothing,
 as `null` does in a static style: what earlier styles set is taken back too. `content` cannot
 depend on a parameter: read an attribute with `attr()`. A run-time `inherit`, `initial`, `unset` or
-`revert`, or a number where the property takes none, throws: the variable cannot carry it.
+`revert`, or a number where the property takes none, throws: the variable cannot carry it. So does a string of
+digits without a unit for a registered variable that needs one.
 
 ## What `props()` returns
 

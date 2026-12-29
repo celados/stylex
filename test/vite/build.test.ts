@@ -394,6 +394,46 @@ describe('a server build', () => {
 		)
 	})
 
+	// Astra 4: an earlier builder's client had the styles, and this one's wrote over its files.
+	test('is not covered by files that are gone', async () => {
+		await using app = await project({
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'web.ts': `${SHEET}console.log('no card here')`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		})
+		const make = async (environments: Record<string, string>) => {
+			const builder = await createBuilder({
+				...app.config(),
+				builder: {},
+				environments: Object.fromEntries(
+					Object.entries(environments).map(([name, input]) => [
+						name,
+						{
+							consumer: name === 'ssr' ? 'server' : 'client',
+							build: {
+								outDir: name === 'ssr' ? 'server' : 'dist',
+								emptyOutDir: true,
+								ssr: name === 'ssr',
+								rollupOptions: { input: `${app.root}/${input}` },
+							},
+						},
+					]),
+				),
+			})
+			for (const name of Object.keys(environments)) {
+				const environment = builder.environments[name]
+				if (environment) await builder.build(environment)
+			}
+		}
+		await make({ client: 'client.ts' })
+		await make({ ssr: 'server.ts' })
+		await make({ client: 'client.ts' })
+		expect(await failure(make({ web: 'web.ts', ssr: 'server.ts' }))).toContain(
+			'Only the server renders these modules',
+		)
+	})
+
 	// A package can be another module on the server, and the constant with it.
 	test('stops when a variable has another value there', async () => {
 		const card = `import { tone } from 'palette'\n${S}export const vars = stylex.defineVars({ ink: tone })\nconst s = stylex.create({ a: { color: vars.ink } })\nexport const card = stylex.props(s.a)`
