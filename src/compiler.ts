@@ -19,6 +19,8 @@ export type Resolve = (
 ) => Promise<string | null>
 
 const strip = (id: string): string => id.replace(/[?#].*$/, '')
+/** The file a resolved id reads. Any query but Vite's own version stamps loads something else. */
+const source = (id: string): string => id.replace(/\?(?:[vt]=[\w.-]+&?)+$/, '')
 
 /** Compiles modules of one program. Holds parsed files and evaluated constants, nothing else. */
 export class Compiler {
@@ -56,7 +58,7 @@ export class Compiler {
 				if (!(error instanceof Unresolved)) throw error
 				const { importer, specifier } = error
 				const found = await resolve(specifier, importer)
-				this.#resolved.set(`${importer}\0${specifier}`, found && strip(found))
+				this.#resolved.set(`${importer}\0${specifier}`, found && source(found))
 			}
 		}
 	}
@@ -78,7 +80,9 @@ export class Compiler {
 		const file = this.#resolved.get(id)
 		if (file === undefined) throw new Unresolved(specifier, importer)
 		if (file === null)
-			throw new StylexError(`Cannot resolve \`${specifier}\` from ${importer}.`)
+			throw new StylexError(
+				`Cannot resolve \`${specifier}\` from ${importer}, or this build leaves it external.`,
+			)
 		const known = this.#modules.get(file)
 		if (known) return known
 		if (!/\.[cm]?[jt]sx?$/.test(file) || !existsSync(file))

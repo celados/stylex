@@ -1,68 +1,114 @@
+import type { NumberUnit } from './property-table.ts'
 import type { Rule } from './rule.ts'
 
 import { branches, type Leaf } from './condition.ts'
 import { StylexError } from './error.ts'
 import { hash } from './hash.ts'
-import { kebab, mergeKey, property } from './properties.ts'
+import {
+	kebab,
+	mergeKey,
+	property,
+	styleKey,
+	variableUnit,
+} from './properties.ts'
 import { Fallbacks } from './style.ts'
-import { cssValue } from './value.ts'
+import { checked, cssValue } from './value.ts'
 
 /** A `stylex.types.*` value: the variable is registered, so it can be animated and is checked. */
 export class Typed {
-	readonly syntax: string
+	readonly type: Type
 	readonly value: unknown
-	constructor(syntax: string, value: unknown) {
-		this.syntax = syntax
+	constructor(type: Type, value: unknown) {
+		this.type = type
 		this.value = value
 	}
 }
 
-const SYNTAX: Record<string, string> = {
-	angle: '<angle>',
-	color: '<color>',
-	image: '<image>',
-	integer: '<integer>',
-	length: '<length>',
-	lengthPercentage: '<length-percentage>',
-	number: '<number>',
-	percentage: '<percentage>',
-	resolution: '<resolution>',
-	time: '<time>',
-	transformFunction: '<transform-function>',
-	transformList: '<transform-list>',
-	url: '<url>',
+type Type = {
+	syntax: string
+	/** What the registration needs and no element sees: the group's rule sets the variable. */
+	initial: string
+	/** A number as this type writes it. */
+	number?: (value: number) => string
+	/** What a bare number set on the variable becomes. */
+	unit?: NumberUnit
+}
+
+const zero = (unit: string) => (value: number) => {
+	if (value !== 0)
+		throw new StylexError(`${value} needs its unit (\`${unit}\`).`)
+	return `0${unit}`
+}
+const px: Pick<Type, 'number' | 'unit'> = {
+	number: (value) => `${value}px`,
+	unit: 'px',
+}
+const TYPES: Record<string, Type> = {
+	angle: { syntax: '<angle>', initial: '0deg', number: zero('deg') },
+	color: { syntax: '<color>', initial: '#0000' },
+	image: { syntax: '<image>', initial: 'linear-gradient(#0000,#0000)' },
+	integer: {
+		syntax: '<integer>',
+		initial: '0',
+		number: (value) => {
+			if (!Number.isInteger(value))
+				throw new StylexError(`${value} is not an integer.`)
+			return String(value)
+		},
+		unit: 'none',
+	},
+	length: { syntax: '<length>', initial: '0px', ...px },
+	lengthPercentage: { syntax: '<length-percentage>', initial: '0px', ...px },
+	number: { syntax: '<number>', initial: '0', number: String, unit: 'none' },
+	percentage: {
+		syntax: '<percentage>',
+		initial: '0%',
+		number: (value) => `${value * 100}%`,
+	},
+	resolution: { syntax: '<resolution>', initial: '1dppx' },
+	time: { syntax: '<time>', initial: '0s', number: zero('s') },
+	transformFunction: { syntax: '<transform-function>', initial: 'scale(1)' },
+	transformList: { syntax: '<transform-list>', initial: 'scale(1)' },
+	url: { syntax: '<url>', initial: 'url("")' },
 }
 
 export function typed(name: string, value: unknown): Typed {
-	const syntax = Object.hasOwn(SYNTAX, name) ? SYNTAX[name] : undefined
-	if (!syntax) throw new StylexError(`stylex.types.${name} does not exist.`)
-	const complete = (v: unknown): unknown => {
-		if (typeof v === 'number')
-			return name === 'length' || name === 'lengthPercentage'
-				? `${v}px`
-				: name === 'percentage'
-					? `${v * 100}%`
-					: String(v)
-		if (typeof v !== 'object' || v === null) return v
+	const type = Object.hasOwn(TYPES, name) ? TYPES[name] : undefined
+	if (!type) throw new StylexError(`stylex.types.${name} does not exist.`)
+	return complete(type, value)
+}
+
+function complete(type: Type, value: unknown): Typed {
+	const text = (v: unknown): unknown => {
+		if (typeof v === 'number') {
+			if (!type.number || !Number.isFinite(v))
+				throw new StylexError(`${v} is not a ${type.syntax}.`)
+			return type.number(v)
+		}
+		if (typeof v !== 'object' || v === null || Array.isArray(v)) return v
 		return Object.fromEntries(
-			Object.entries(v).map(([k, inner]) => [k, complete(inner)]),
+			Object.entries(v).map(([k, inner]) => [k, text(inner)]),
 		)
 	}
-	return new Typed(syntax, complete(value))
+	return new Typed(type, text(value))
 }
 
 /** What `stylex.defineVars` returns: names to use in styles, and the class themes attach to. */
 export class VarGroup {
 	readonly className: string
 	readonly vars: ReadonlyMap<string, string>
+	/** The registered types among them, which a theme's values take too. */
+	readonly types: ReadonlyMap<string, Type>
 	readonly rules: readonly Rule[]
 	constructor(
 		className: string,
 		vars: ReadonlyMap<string, string>,
+		types: ReadonlyMap<string, Type>,
 		rules: readonly Rule[],
 	) {
 		this.className = className
 		this.vars = vars
+		this.types = types
 		this.rules = rules
 	}
 }
@@ -94,6 +140,7 @@ function values(name: string, value: unknown, path: string[]): Leaf<string>[] {
 	if (typeof value === 'string' || typeof value === 'number') {
 		const text = String(value).trim()
 		if (text === '') throw new StylexError(`${name} is empty.`)
+		checked(name, text)
 		return [{ value: text, path, weight: 0 }]
 	}
 	if (
@@ -109,7 +156,7 @@ function values(name: string, value: unknown, path: string[]): Leaf<string>[] {
 		throw new StylexError('A conditional variable needs a `default`.')
 	const branch = Object.fromEntries(Object.entries(value))
 	for (const at of Object.keys(branch))
-		if (at !== 'default' && !/^@(?:media|supports)\b/.test(at))
+		if (at !== 'default' && !/^@(?:media|supports)\b/i.test(at))
 			throw new StylexError(
 				`\`${at}\`: a variable can only vary by @media or @supports.`,
 			)
@@ -160,30 +207,27 @@ export function defineVars(
 ): VarGroup {
 	const className = `x${hash(id)}`
 	const vars = new Map<string, string>()
+	const types = new Map<string, Type>()
 	const rules: Rule[] = []
 	const declarations: Declarations = new Map()
 	for (const [key, value] of entries(raw, 'stylex.defineVars')) {
 		const name = key.startsWith('--') ? key : `--x${hash(`${id}.${key}`)}`
 		vars.set(key, name)
 		if (value instanceof Typed) {
-			let initial = value.value
-			while (
-				typeof initial === 'object' &&
-				initial !== null &&
-				'default' in initial
-			)
-				initial = initial.default
+			const { initial, syntax, unit } = value.type
+			types.set(key, value.type)
+			variableUnit(name, unit ?? 'invalid')
 			rules.push({
 				key: `@${name}`,
-				css: `@property ${name}{syntax:"${value.syntax}";inherits:true;initial-value:${String(initial)}}`,
+				css: `@property ${name}{syntax:"${syntax}";inherits:true;initial-value:${initial}}`,
 				priority: -1,
 				property: '',
 			})
-		}
+		} else variableUnit(name, undefined)
 		declare(name, value, declarations)
 	}
 	const selector = `${options.shadowRoot ? ':root,:host' : ':root'},.${className}`
-	return new VarGroup(className, vars, [
+	return new VarGroup(className, vars, types, [
 		...rules,
 		...valueRules(className, selector, declarations, 0.1),
 	])
@@ -209,7 +253,9 @@ export function createTheme(
 			throw new StylexError(
 				`The theme sets \`${key}\`, which the variables do not define.`,
 			)
-		declare(name, value, declarations)
+		const type = group.types.get(key)
+		const own = value instanceof Typed ? value.value : value
+		declare(name, type ? complete(type, own) : own, declarations)
 	}
 	const text = JSON.stringify([group.className, [...declarations.values()]])
 	const className = `x${hash(text)}`
@@ -223,7 +269,7 @@ function plainDeclarations(raw: unknown, what: string): string {
 	return entries(raw, what)
 		.filter(([, value]) => value !== null)
 		.map(([authored, value]) => {
-			const key = mergeKey(authored)
+			const key = mergeKey(styleKey(authored))
 			const { name } = property(key)
 			const values = value instanceof Fallbacks ? value.values : [value]
 			return values

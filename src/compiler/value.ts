@@ -1,7 +1,7 @@
 import { StylexError } from './error.ts'
 import { kebab, property } from './properties.ts'
 
-type Token = {
+export type Token = {
 	kind: 'space' | 'string' | 'function' | 'word' | 'divider'
 	text: string
 }
@@ -126,7 +126,7 @@ export function cssValue(key: string, value: string | number): string {
 }
 
 /** The unit a bare number gets under `key`: `''` when it keeps none. */
-export function numberUnit(key: string): string {
+function numberUnit(key: string): string {
 	const { unit } = property(key)
 	if (unit === 'invalid')
 		throw new StylexError(`\`${key}\` takes no plain number.`)
@@ -136,8 +136,7 @@ export function numberUnit(key: string): string {
 function number(key: string, value: number): string {
 	if (!Number.isFinite(value))
 		throw new StylexError(`\`${key}: ${value}\` is not a CSS number.`)
-	const rounded = Math.round(value * 10_000) / 10_000
-	return `${rounded}${numberUnit(key)}`
+	return `${value}${numberUnit(key)}`
 }
 
 function text(key: string, value: string): string {
@@ -145,21 +144,32 @@ function text(key: string, value: string): string {
 	if (QUOTED.has(key)) return content(trimmed)
 	if (trimmed === '')
 		throw new StylexError(`\`${key}\` is empty; use null to unset it.`)
-	const parts = tokens(trimmed)
-	if (
-		parts.some(
-			(t) => t.text.toLowerCase().startsWith('!important') || t.text === '!',
-		)
-	)
-		throw new StylexError(
-			`\`${key}: ${value}\`: \`!important\` reverses the order of cascade layers, so the wrong style would win. Pass the style later instead.`,
-		)
+	const parts = checked(key, trimmed)
 	const names = NAMES_PROPERTIES.has(key)
 	return parts
 		.map((t) => (names && t.kind === 'word' ? kebab(t.text) : t.text))
 		.join('')
 }
 
+/** The tokens of a value that can stand in a declaration without ending or outranking it. */
+export function checked(key: string, value: string): Token[] {
+	const parts = tokens(value)
+	const bare = (t: Token) => t.text.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '')
+	if (
+		parts.some(
+			(t, i) =>
+				t.kind !== 'string' &&
+				(/!\s*important/i.test(bare(t)) || (t.text === '!' && i > 0)),
+		)
+	)
+		throw new StylexError(
+			`\`${key}: ${value}\`: \`!important\` reverses the order of cascade layers, so the wrong style would win. Pass the style later instead.`,
+		)
+	return parts
+}
+
+/** Substituted when the element is styled, long after the declaration was accepted. */
+const LATE = /\b(?:var|env|attr)\(/i
 const VAR = /^var\(\s*(--[\w-]+)\s*\)$/
 
 /**
@@ -169,6 +179,13 @@ const VAR = /^var\(\s*(--[\w-]+)\s*\)$/
 export function firstThatWorks(
 	values: readonly (string | number)[],
 ): (string | number)[] {
+	const late = values.findIndex(
+		(v) => typeof v === 'string' && LATE.test(v) && !VAR.test(v),
+	)
+	if (late !== -1 && late < values.length - 1)
+		throw new StylexError(
+			`firstThatWorks: a browser accepts \`${values[late]}\` before it knows the variable, so nothing after it is ever used. Put the fallback inside: \`var(--x, …)\`.`,
+		)
 	const first = values.findIndex((v) => typeof v === 'string' && VAR.test(v))
 	if (first === -1) return [...values].reverse()
 	const chain: string[] = []
@@ -185,6 +202,11 @@ export function firstThatWorks(
 			break
 		}
 	}
+	const unused = values[first + chain.length + (last === undefined ? 0 : 1)]
+	if (unused !== undefined)
+		throw new StylexError(
+			`firstThatWorks: \`${unused}\` is never used: a \`var()\` has one fallback, \`${last}\`, and the browser does not check it.`,
+		)
 	let css = last
 	for (const name of chain.reverse())
 		css = css === undefined ? `var(${name})` : `var(${name}, ${css})`

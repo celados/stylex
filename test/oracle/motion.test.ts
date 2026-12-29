@@ -16,9 +16,13 @@ async function page(code: string) {
 		`import * as stylex from '@stylexjs/stylex'\n${code}`,
 	)
 	const opened = await browser.newPage()
-	const name = String(Object(run(out)['box']).class)
+	const box: unknown = run(out)['box']
+	const name = String(Object(box).class)
+	const style = Object.entries<string>(Object(Object(box).style))
+		.map(([key, value]) => `${key}:${value}`)
+		.join(';')
 	await opened.setContent(
-		`<!doctype html><style>${renderSheet(rules)}</style><div id=box class="${name}">x</div>`,
+		`<!doctype html><style>${renderSheet(rules)}</style><div id=box class="${name}" style="${style}">x</div>`,
 	)
 	return opened
 }
@@ -83,5 +87,41 @@ test('`@starting-style` gives an element its entry', async () => {
 		return getComputedStyle(fresh).opacity
 	})
 	expect(middle).toBe('0.25')
+	await opened.close()
+})
+
+// A registration with an initial value the browser cannot read at parse time is dropped whole.
+test('a typed variable stays typed whatever its default is written in', async () => {
+	const opened = await page(`
+		const vars = stylex.defineVars({ size: stylex.types.length('1rem'), turn: stylex.types.angle(0) })
+		const grow = stylex.keyframes({ to: { [vars.size]: '32px', [vars.turn]: '80deg' } })
+		const s = stylex.create({ box: {
+			width: vars.size, rotate: vars.turn,
+			animationName: grow, animationDuration: '1s', animationTimingFunction: 'linear', animationFillMode: 'both',
+		} })
+		export const box = stylex.props(s.box)
+	`)
+	const seen = await opened.locator('#box').evaluate((node) => {
+		for (const animation of node.getAnimations()) {
+			animation.pause()
+			animation.currentTime = 250
+		}
+		const { rotate, width } = getComputedStyle(node)
+		return { rotate, width }
+	})
+	expect(seen).toEqual({ rotate: '20deg', width: '20px' })
+	await opened.close()
+})
+
+test('a run-time value reaches a pseudo-element that has a state', async () => {
+	const opened = await page(`
+		const s = stylex.create({ box: (ink) => ({ ':hover::before': { content: '', color: ink } }) })
+		export const box = stylex.props(s.box('blue'))
+	`)
+	await opened.locator('#box').hover()
+	const color = await opened
+		.locator('#box')
+		.evaluate((node) => getComputedStyle(node, '::before').color)
+	expect(color).toBe('rgb(0, 0, 255)')
 	await opened.close()
 })

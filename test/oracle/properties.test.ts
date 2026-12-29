@@ -108,3 +108,20 @@ test('a property that covers more always loses', async () => {
 	expect(wrong).toEqual([])
 	expect(pairs).toBeGreaterThan(300)
 })
+
+// Two names of one side of the box: neither covers more, so only one key lets the later one win.
+test('a block-axis property is the same key as the physical one it is', async () => {
+	const slots = await coverage([...rankedProperties().keys()])
+	const single = [...slots].flatMap(([name, own]) => {
+		const [slot, ...more] = own
+		// Which side an inline one or a corner is depends on the direction.
+		const turns = /inline-(?:start|end)|(?:start|end)-(?:start|end)/.test(name)
+		return slot && more.length === 0 && !turns ? [[name, slot] as const] : []
+	})
+	const apart: string[] = []
+	for (const [i, [a, slot]] of single.entries())
+		for (const [b, other] of single.slice(i + 1))
+			if (slot === other && mergeKey(camel(a)) !== mergeKey(camel(b)))
+				apart.push(`${a} and ${b}`)
+	expect(apart).toEqual([])
+})

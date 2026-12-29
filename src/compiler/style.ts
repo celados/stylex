@@ -6,13 +6,14 @@ import {
 	condition,
 	exclusive,
 	isCondition,
+	isWhere,
 	type Leaf,
 	PSEUDO_ELEMENT,
 	RANK,
 } from './condition.ts'
 import { StylexError } from './error.ts'
 import { hash } from './hash.ts'
-import { mergeKey, property } from './properties.ts'
+import { mergeKey, property, styleKey } from './properties.ts'
 import { cssValue, QUOTED } from './value.ts'
 
 /** Declarations in ascending preference, from `stylex.firstThatWorks`. */
@@ -70,7 +71,8 @@ function block(
 	style: Style,
 	emit: (rule: Rule) => void,
 ): void {
-	for (const [key, value] of Object.entries(raw)) {
+	for (const [authored, value] of Object.entries(raw)) {
+		const key = styleKey(authored)
 		if (isCondition(key)) {
 			if (condition(key).kind !== 'pseudo-element')
 				throw new StylexError(
@@ -142,7 +144,9 @@ function atoms(
 			css = `var(${variable})`
 			dynamic = { index: value.index, variable, key }
 			// A pseudo-element reads the variable off its element, so there it has to inherit.
-			const inherits = path.some((at) => at.startsWith('::'))
+			const inherits = path.some(
+				(at) => condition(at).kind === 'pseudo-element',
+			)
 			emit({
 				key: variable,
 				css: `@property ${variable}{syntax:"*";inherits:${inherits}}`,
@@ -206,7 +210,7 @@ function atom(key: string, place: Placed, emit: (rule: Rule) => void): string {
 		const className = `x${hash(id)}`
 		// `:where()` keeps every rule at one class of specificity: order alone decides.
 		const state = classes.map((c) =>
-			c.text.startsWith(':where(') ? c.text : `:where(${c.text})`,
+			isWhere(c.text) ? c.text : `:where(${c.text})`,
 		)
 		const selector = `.${className}${state.join('')}${elements.map((c) => c.text).join('')}`
 		if (weight >= elements.length * PSEUDO_ELEMENT + RANK || order >= 90)

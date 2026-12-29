@@ -216,3 +216,46 @@ test('after every edit the page shows what a fresh start would', async () => {
 		await server.close()
 	}
 }, 100_000)
+
+// Invalidating the sheet used to reach the modules that import it, and from there, round the
+// cycle, whatever was being compiled: the first page never loaded.
+test('a module that imports the entry back is neither lost nor left behind', async () => {
+	const tone = APP['tone.stylex.ts'] ?? ''
+	await using app = await project({
+		...APP,
+		'tone.stylex.ts': `import './main.ts'\n${tone}`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const color = (want: string) =>
+		page.waitForFunction(
+			(expected) => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === expected
+			},
+			want,
+			{ timeout: 5000 },
+		)
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await color('rgb(255, 0, 0)')
+		// Vite itself reloads nothing when a cycle through the entry changes.
+		for (const [files, want] of [
+			[{ 'tone.stylex.ts': tone }, 'rgb(255, 0, 0)'],
+			[{ 'tone.stylex.ts': `import './main.ts'\n${tone}` }, 'rgb(255, 0, 0)'],
+			[{ 'main.ts': MAIN('') }, 'rgb(0, 128, 0)'],
+		] as const) {
+			await app.write(files)
+			await Bun.sleep(200)
+			await page.reload()
+			await color(want)
+		}
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 60_000)

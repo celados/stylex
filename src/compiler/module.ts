@@ -235,6 +235,13 @@ export function unwrap(node: Node): Node {
 	return inner
 }
 
+/** The name a member expression starts from: `a.b.c` → `a`. */
+export function rootName(node: Node): string | undefined {
+	const inner = unwrap(node)
+	if (inner.type === 'MemberExpression') return rootName(inner.object)
+	return inner.type === 'Identifier' ? inner.name : undefined
+}
+
 /** `stylex.when.ancestor` → `when.ancestor`, through whichever names this module imports. */
 export function apiName(module: Module, callee: Node): string | undefined {
 	const node = unwrap(callee)

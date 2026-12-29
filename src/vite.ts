@@ -67,14 +67,16 @@ type VitestHook = {
 }
 
 // The client and server builds of an app may run in separate plugin instances.
-const built = new Map<string, Map<string, Entries>>()
+type Built = { entries: Entries; onServer: boolean }
+const built = new Map<string, Map<string, Built>>()
 
 /**
  * Compiles StyleX and serves the program's one stylesheet as `@stylexjs/stylex/sheet.css`, which
  * the app imports from its entry. Goes before the framework's plugin.
  */
 export function stylex(options: StylexOptions = {}): Plugin[] {
-	const compiler = new Compiler({ shadowRoot: options.shadowRoot ?? false })
+	// One each: a specifier can lead elsewhere on the server, and the constant with it.
+	const compilers = new Map<string, Compiler>()
 	const environments = new Map<string, Entries>()
 	let root = ''
 	let building = false
@@ -85,6 +87,14 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 		let entries = environments.get(environment)
 		if (!entries) environments.set(environment, (entries = new Map()))
 		return entries
+	}
+	const compilerOf = (environment: string): Compiler => {
+		let compiler = compilers.get(environment)
+		if (!compiler) {
+			compiler = new Compiler({ shadowRoot: options.shadowRoot ?? false })
+			compilers.set(environment, compiler)
+		}
+		return compiler
 	}
 	const render = (entries: Iterable<Entry>): string =>
 		renderSheet(
@@ -166,6 +176,11 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 			filter: { id: SOURCE },
 			async handler(code, id) {
 				const entries = entriesOf(this.environment.name)
+				const compiler = compilerOf(this.environment.name)
+				if (this.environment.mode === 'dev') {
+					const node = this.environment.moduleGraph.getModuleById(id)
+					if (node?.importers.size === 0) first(this.environment).add(node)
+				}
 				// Even without StyleX: what the module imports decides which styles are in the page.
 				sheet?.changed()
 				try {
@@ -199,6 +214,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 		async hotUpdate(update) {
 			const { file, modules, type } = update
 			if (!SOURCE.test(file)) return undefined
+			const compiler = compilerOf(this.environment.name)
 			compiler.forget(file)
 			if (type !== 'update') compiler.forgetResolutions()
 			const entries = entriesOf(this.environment.name)
@@ -248,11 +264,16 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 			handler(_output, bundle) {
 				if (!building) return
 				const own = current(entriesOf(this.environment.name), this)
-				const project = built.get(root) ?? new Map<string, Entries>()
-				built.set(root, project.set(this.environment.name, own))
-				// A server's pages link what the client build wrote, and that one was checked.
 				const onServer = this.environment.config.consumer === 'server'
+				const project = built.get(root) ?? new Map<string, Built>()
+				project.set(this.environment.name, { entries: own, onServer })
+				built.set(root, project)
+				// A server's pages link what the client build wrote, and that one was checked.
 				const linked = onServer && project.has('client')
+				const { meta } = this
+				const apart = uncovered(project)
+				// A watching build may hold the other environment's previous pass.
+				if (apart && meta.watchMode) this.warn(apart)
 				const problem =
 					(linked ? undefined : unlinked(bundle, own)) ??
 					incomplete(
@@ -260,7 +281,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 						sheetEntries(this.environment.name, this),
 						onServer,
 					) ??
-					uncovered(project, this.environment)
+					(meta.watchMode ? undefined : apart)
 				if (problem) this.error(problem)
 			},
 		},
@@ -271,7 +292,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 	function sheetEntries(name: string, context: Rollup.PluginContext): Entry[] {
 		const own = [...current(entriesOf(name), context).values()]
 		if (context.environment.config.consumer === 'client') return own
-		const client = built.get(root)?.get('client')
+		const client = built.get(root)?.get('client')?.entries
 		return client ? [...client.values()] : own
 	}
 }
@@ -313,9 +334,15 @@ function devSheet(server: ViteDevServer, current: () => string): DevSheet {
 				(node) => ({ environment, node }),
 			),
 		)
+	// Only the sheet itself: Vite goes on to its importers, and a module that imports one of them
+	// back would be compiled again, and change the sheet again, for ever.
 	const invalidate = () => {
-		for (const { environment, node } of nodes())
+		for (const { environment, node } of nodes()) {
+			const importers = [...node.importers]
+			node.importers.clear()
 			environment.moduleGraph.invalidateModule(node)
+			for (const importer of importers) node.importers.add(importer)
+		}
 	}
 	const send = async (seen: string): Promise<void> => {
 		let now: string
@@ -369,26 +396,54 @@ const HANDSHAKE: Plugin = {
 }
 
 const imported = new WeakSet<EnvironmentModuleNode>()
+const firsts = new WeakMap<DevEnvironment, Set<EnvironmentModuleNode>>()
 
-/** Entries whose module something still imports: an edit can leave one behind in the graph. */
+/**
+ * Modules compiled before anything was known to import them, the earliest first: a page's entries,
+ * and any whose importer was still being read.
+ */
+function first(environment: DevEnvironment): Set<EnvironmentModuleNode> {
+	let nodes = firsts.get(environment)
+	if (!nodes) firsts.set(environment, (nodes = new Set()))
+	return nodes
+}
+
+/**
+ * Entries whose module a page's entry still leads to: an edit can leave one behind in the graph,
+ * and two left behind may import each other, as an entry and its module may.
+ */
 function liveEntries(environment: DevEnvironment, entries: Entries): Entry[] {
 	const graph = environment.moduleGraph
-	const known = new Map<EnvironmentModuleNode, boolean>()
-	const live = (node: EnvironmentModuleNode): boolean => {
-		const cached = known.get(node)
-		if (cached !== undefined) return cached
-		known.set(node, false)
-		if (node.importers.size > 0) imported.add(node)
-		const alive =
-			node.importers.size > 0
-				? [...node.importers].some(live)
-				: !imported.has(node)
-		known.set(node, alive)
-		return alive
+	const early = first(environment)
+	const above = new Set<EnvironmentModuleNode>()
+	for (const id of entries.keys()) {
+		const node = graph.getModuleById(id)
+		if (node) above.add(node)
 	}
+	// The sets grow while they are walked.
+	for (const node of above)
+		for (const importer of node.importers) {
+			imported.add(node)
+			above.add(importer)
+		}
+	const live = new Set<EnvironmentModuleNode>()
+	const starts = new Set<EnvironmentModuleNode>()
+	const start = (node: EnvironmentModuleNode): void => {
+		if (live.has(node)) return
+		starts.add(node)
+		live.add(node)
+		for (const reached of live)
+			for (const next of reached.importedModules)
+				if (above.has(next)) live.add(next)
+	}
+	for (const node of above)
+		if (node.importers.size === 0 && !imported.has(node)) start(node)
+	// What imports an entry is only reached from it, so the one that came first is the entry.
+	for (const node of early) if (above.has(node)) start(node)
+	for (const node of live) if (!starts.has(node)) early.delete(node)
 	return [...entries].flatMap(([id, entry]) => {
 		const node = graph.getModuleById(id)
-		return node && live(node) ? [entry] : []
+		return node && live.has(node) ? [entry] : []
 	})
 }
 
@@ -478,22 +533,29 @@ function incomplete(
 	return `The written stylesheet (${[...files].join(', ')}) lost ${missing.size} StyleX rules: ${[...missing].slice(0, 5).join(', ')}.`
 }
 
-/** A server-rendered page links the client's sheet, so the client build must have seen its styles. */
-function uncovered(
-	project: ReadonlyMap<string, Entries>,
-	environment: Rollup.PluginContext['environment'],
-): string | undefined {
-	const client = project.get('client')
-	if (environment.config.consumer !== 'server' || !client) return undefined
-	const known = new Set(
+/**
+ * A server-rendered page links the client's sheet, so that one has to hold every rule the server
+ * names, saying the same. Whichever build ends last compares them.
+ */
+function uncovered(project: ReadonlyMap<string, Built>): string | undefined {
+	const client = project.get('client')?.entries
+	if (!client) return undefined
+	const known = new Map(
 		[...client.values()].flatMap((entry) =>
-			entry.rules.map((rule) => rule.key),
+			entry.rules.map((rule) => [rule.key, rule.css] as const),
 		),
 	)
-	const own = project.get(environment.name) ?? new Map<string, Entry>()
-	const modules = [...own].filter(([, entry]) =>
-		entry.rules.some((rule) => !known.has(rule.key)),
-	)
-	if (modules.length === 0) return undefined
-	return `Only the server renders these modules, so the page's stylesheet lacks their styles: ${modules.map(([id]) => id).join(', ')}. Import them from the client too.`
+	const missing = new Set<string>()
+	const different = new Set<string>()
+	for (const { entries, onServer } of project.values())
+		if (onServer)
+			for (const [id, { rules }] of entries)
+				for (const { css, key } of rules)
+					if (!known.has(key)) missing.add(id)
+					else if (known.get(key) !== css) different.add(id)
+	if (missing.size > 0)
+		return `Only the server renders these modules, so the page's stylesheet lacks their styles: ${[...missing].join(', ')}. Import them from the client too.`
+	if (different.size > 0)
+		return `The server and the client compile these modules to different styles, and the page has only the client's: ${[...different].join(', ')}. A constant they use comes from a module that is another one on the server.`
+	return undefined
 }

@@ -18,15 +18,11 @@ import {
 	Unresolved,
 } from './evaluate.ts'
 import { Typed, VarGroup } from './globals.ts'
-import {
-	apiName,
-	eachChild,
-	type Module,
-	patternNames,
-	unwrap,
-} from './module.ts'
+import { apiName, eachChild, type Module, rootName, unwrap } from './module.ts'
+import { property } from './properties.ts'
+import { isFunction, mayHoist, scopeNames } from './scope.ts'
 import { Fallbacks, type Style } from './style.ts'
-import { NAMES_PROPERTIES, numberUnit } from './value.ts'
+import { NAMES_PROPERTIES } from './value.ts'
 
 export type Transformed = {
 	code: string
@@ -56,6 +52,8 @@ const ARGUMENT = /^(?:when\.|types\.|firstThatWorks$)/
 const HELPER = '__stylexDynamic'
 /** The unit slot of a value that names properties; the runtime writes them as CSS does. */
 const PROPERTY_NAMES = '-'
+/** The unit slot of a property that takes no number. */
+const NO_NUMBER = '!'
 
 export function transformModule(
 	program: Program,
@@ -71,14 +69,18 @@ export function transformModule(
 		for (const file of found.files) files.add(file)
 		return found.value
 	}
-	let helper = false
+	const helper = freeName(module.code, HELPER)
+	let helps = false
+	const compiled: Site[] = []
 	for (const site of sites(module)) {
 		const { api, call, name } = site
 		if (RUNTIME.has(api)) {
+			refuseMissing(evaluator, module, site)
 			const found = fold(evaluator, module, site)
 			if (!found) continue
 			take(found)
 			write(code, site, String(found.value))
+			compiled.push(site)
 			continue
 		}
 		locate(module.file, call, () => {
@@ -96,12 +98,17 @@ export function transformModule(
 						),
 			)
 			if (value instanceof Styles)
-				helper ||= [...value.entries.values()].some((entry) => 'fn' in entry)
-			code.overwrite(call.start, call.end, literal(module, value))
+				helps ||= [...value.entries.values()].some((entry) => 'fn' in entry)
+			code.overwrite(call.start, call.end, literal(module, value, helper))
+			compiled.push(site)
 		})
 	}
+	keepImports(module, compiled, code)
 	// On the first line, so nothing below it moves.
-	if (helper) code.prepend(`import { ${HELPER} } from "@stylexjs/stylex";`)
+	if (helps) {
+		const name = helper === HELPER ? HELPER : `${HELPER} as ${helper}`
+		code.prepend(`import { ${name} } from "@stylexjs/stylex";`)
+	}
 	files.delete(module.file)
 	return {
 		code: code.toString(),
@@ -113,6 +120,38 @@ export function transformModule(
 		rules: [...rules.values()],
 		files: [...files],
 	}
+}
+
+const freeName = (code: string, name: string): string =>
+	code.includes(name) ? freeName(code, `${name}_`) : name
+
+/**
+ * An import whose last use was compiled away looks unused, and TypeScript drops it with all it
+ * does: the variables the other module declares, whatever else it runs.
+ */
+function keepImports(
+	module: Module,
+	compiled: readonly Site[],
+	code: MagicString,
+): void {
+	const used = new Set<string>()
+	const visit = (node: Node): void => {
+		if (node.type === 'Identifier') used.add(node.name)
+		eachChild(node, visit)
+	}
+	for (const { call } of compiled) visit(call)
+	for (const statement of module.program.body)
+		if (
+			statement.type === 'ImportDeclaration' &&
+			statement.specifiers.some(({ local }) => {
+				const binding = module.bindings.get(local.name)
+				return binding?.kind === 'import' && used.has(local.name)
+			})
+		)
+			code.appendLeft(
+				statement.end,
+				`;import ${JSON.stringify(statement.source.value)};`,
+			)
 }
 
 function write(code: MagicString, site: Site, className: string): void {
@@ -144,8 +183,7 @@ function sites(module: Module): readonly Site[] {
 }
 
 function findSites(module: Module): Site[] {
-	// Finding what `var` hoists takes a walk of every function; hardly any module has one.
-	const hoists = /\bvar\s+[\w$[{]/.test(module.code)
+	const hoists = mayHoist(module.code)
 	const names = [
 		...[...module.namespaces].map((n) => `${escape(n)}\\s*\\.`),
 		...[...module.named.keys()].map((n) => `${escape(n)}\\b`),
@@ -194,12 +232,13 @@ function findSites(module: Module): Site[] {
 			}
 		else {
 			const own = scopeNames(node, hoists)
-			if (own.length > 0 || isFunction(node))
+			const inside = isFunction(node) || NESTED.test(node.type)
+			if (own.length > 0 || inside)
 				inner = {
 					hidden: new Set([
 						...around.hidden,
 						...own,
-						...(isFunction(node) ? [INSIDE] : []),
+						...(inside ? [INSIDE] : []),
 					]),
 					spread: undefined,
 					element: undefined,
@@ -216,79 +255,12 @@ function findSites(module: Module): Site[] {
 	return out
 }
 
-/** Marks code inside a function, which no declared name can equal. */
+/** Marks code that is not at the top level of the module; no declared name can equal it. */
 const INSIDE = '=>'
+const NESTED =
+	/^(?:BlockStatement|CatchClause|ClassBody|DoWhileStatement|For\w*Statement|IfStatement|LabeledStatement|SwitchStatement|TSModuleBlock|TryStatement|WhileStatement)$/
 
 const escape = (name: string): string => name.replace(/\$/g, '\\$')
-
-const isFunction = (node: Node): boolean =>
-	node.type === 'ArrowFunctionExpression' ||
-	node.type === 'FunctionExpression' ||
-	node.type === 'FunctionDeclaration'
-
-function rootName(node: Node): string | undefined {
-	const inner = unwrap(node)
-	if (inner.type === 'MemberExpression') return rootName(inner.object)
-	return inner.type === 'Identifier' ? inner.name : undefined
-}
-
-/** Names a node declares for what it contains. */
-function scopeNames(node: Node, hoists: boolean): string[] {
-	switch (node.type) {
-		case 'ArrowFunctionExpression':
-		case 'FunctionExpression':
-		case 'FunctionDeclaration':
-			return [
-				...node.params.flatMap((p) => [...patternNames(p)]),
-				...(node.type !== 'ArrowFunctionExpression' && node.id
-					? [node.id.name]
-					: []),
-				...(node.body ? hoisted(node.body, hoists) : []),
-			]
-		case 'BlockStatement':
-		case 'StaticBlock':
-			return node.body.flatMap(declared)
-		case 'SwitchStatement':
-			return node.cases.flatMap((c) => c.consequent.flatMap(declared))
-		case 'ForStatement':
-			return node.init ? declared(node.init) : []
-		case 'ForInStatement':
-		case 'ForOfStatement':
-			return declared(node.left)
-		case 'CatchClause':
-			return [...patternNames(node.param)]
-		case 'ClassExpression':
-			return node.id ? [node.id.name] : []
-		default:
-			return []
-	}
-}
-
-function declared(node: Node): string[] {
-	if (node.type === 'VariableDeclaration')
-		return node.declarations.flatMap((d) => [...patternNames(d.id)])
-	if (
-		(node.type === 'FunctionDeclaration' || node.type === 'ClassDeclaration') &&
-		node.id
-	)
-		return [node.id.name]
-	return []
-}
-
-/** What a function body declares, with `var` from any block inside it. */
-function hoisted(body: Node, vars: boolean): string[] {
-	const out: string[] = []
-	const visit = (node: Node): void => {
-		if (node.type === 'VariableDeclaration' && node.kind === 'var')
-			out.push(...declared(node))
-		if (isFunction(node)) return
-		eachChild(node, visit)
-	}
-	if (body.type === 'BlockStatement') out.push(...body.body.flatMap(declared))
-	else return out
-	if (vars) visit(body)
-	return out
-}
 
 /**
  * The class a `stylex.props()` call always gives, when every argument is a style fixed at build
@@ -341,6 +313,33 @@ function fold(
 	return dynamic ? undefined : found
 }
 
+/** A style named in `props()` that its styles do not have: at run time it would just be absent. */
+function refuseMissing(evaluator: Evaluator, module: Module, site: Site): void {
+	const visit = (node: Node): void => {
+		if (isFunction(node)) return
+		if (
+			node.type === 'MemberExpression' &&
+			(!node.computed || unwrap(node.property).type === 'Literal') &&
+			isFixed(module, node.object)
+		) {
+			const root = rootName(node.object)
+			if (root && !site.hidden.has(root) && module.bindings.has(root)) {
+				const styles = attempt(() =>
+					evaluator.collect(module, () =>
+						evaluator.expression(node.object, { module, locals: undefined }),
+					),
+				)
+				if (styles?.value instanceof Styles) {
+					evaluator.expression(node, { module, locals: undefined })
+					return
+				}
+			}
+		}
+		eachChild(node, visit)
+	}
+	for (const argument of site.call.arguments) visit(argument)
+}
+
 /** `styles.root`, not `styles[size]`: a computed key may be known, but reads as a run-time choice. */
 function isFixed(module: Module, node: Node): boolean {
 	const inner = unwrap(node)
@@ -369,7 +368,7 @@ function className(atom: unknown): string {
 		: ''
 }
 
-function literal(module: Module, value: unknown): string {
+function literal(module: Module, value: unknown, helper: string): string {
 	if (value instanceof Marker)
 		return object([[value.className, JSON.stringify(value.className)], FLAG])
 	if (value instanceof Theme)
@@ -388,14 +387,27 @@ function literal(module: Module, value: unknown): string {
 		return object(
 			[...value.entries].map(([key, entry]) => [
 				key,
-				'fn' in entry ? dynamicFunction(module, entry) : styleObject(entry),
+				'fn' in entry
+					? dynamicFunction(module, entry, helper)
+					: styleObject(entry),
 			]),
 		)
-	if (typeof value === 'string' || typeof value === 'number')
-		return JSON.stringify(value)
 	if (value instanceof Fallbacks || value instanceof Typed) return 'undefined'
-	if (isPlain(value)) return `(${JSON.stringify(value)})`
-	throw new StylexError('This definition has no run-time value.')
+	return data(value)
+}
+
+/** A constant as source text. `JSON.stringify` would drop or change what it does not know. */
+function data(value: unknown): string {
+	if (typeof value === 'string') return JSON.stringify(value)
+	if (typeof value === 'number') return Object.is(value, -0) ? '-0' : `${value}`
+	if (value === null || value === undefined || typeof value === 'boolean')
+		return `${value}`
+	if (Array.isArray(value)) return `[${value.map(data).join(', ')}]`
+	if (isPlain(value))
+		return `({ ${Object.entries(value)
+			.map(([key, inner]) => `${JSON.stringify(key)}: ${data(inner)}`)
+			.join(', ')} })`
+	throw new StylexError('This constant holds what has no run-time value.')
 }
 
 const FLAG = ['$$css', 'true'] as const
@@ -421,7 +433,11 @@ function styleObject(style: Style): string {
  * `(w) => ({ width: w })` keeps its parameters and each expression, in the authored order and
  * once each; the helper pairs their values with the classes that read them.
  */
-function dynamicFunction(module: Module, entry: DynamicStyle): string {
+function dynamicFunction(
+	module: Module,
+	entry: DynamicStyle,
+	helper: string,
+): string {
 	const { expressions, fn, style } = entry
 	if (fn.type !== 'ArrowFunctionExpression')
 		throw new StylexError('Not a dynamic style.')
@@ -435,22 +451,18 @@ function dynamicFunction(module: Module, entry: DynamicStyle): string {
 						name,
 						dynamic.variable,
 						dynamic.index,
-						numberUnitOrNone(dynamic.key),
+						slotUnit(dynamic.key),
 					]),
 				)
 	const params = module.code.slice(fn.start, fn.body.start)
 	const values = expressions.map(
 		(node) => `(${module.code.slice(node.start, node.end)})`,
 	)
-	return `${params}${HELPER}(${styleObject(style)}, [${slots.join(', ')}], [${values.join(', ')}])`
+	return `${params}${helper}(${styleObject(style)}, [${slots.join(', ')}], [${values.join(', ')}])`
 }
 
-function numberUnitOrNone(key: string): string {
+function slotUnit(key: string): string {
 	if (NAMES_PROPERTIES.has(key)) return PROPERTY_NAMES
-	try {
-		return numberUnit(key)
-	} catch {
-		// The property takes no number; the caller's types say so, and a string still works.
-		return ''
-	}
+	const { unit } = property(key)
+	return unit === 'invalid' ? NO_NUMBER : unit === 'none' ? '' : unit
 }

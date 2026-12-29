@@ -28,6 +28,8 @@ export type Vars = Readonly<Record<string, Var>>
 
 export const WIDE = '@media (min-width: 900px)'
 export const WIDER = '@media (min-width: 640px)'
+/** The same kind of condition as `WIDER`, without the space most write. */
+export const TIGHT = '@media(min-width: 320px)'
 export const SUPPORTED = '@supports (display: grid)'
 
 const WEIGHTS: Record<string, number> = {
@@ -42,8 +44,12 @@ const WEIGHTS: Record<string, number> = {
 	':active': 170,
 	':hover:not([data-a])': 134,
 	':is(:active, [data-b])': 170,
+	':is(div:hover)': 130,
+	':where([data-a])[data-b]': 44,
+	':FOCUS': 150,
 	[SUPPORTED]: 30,
 	[WIDER]: 200,
+	[TIGHT]: 200,
 	[WIDE]: 200,
 }
 
@@ -69,6 +75,12 @@ function matches(condition: string, on: ReadonlySet<string>): boolean {
 			return true
 		case ':is(:active, [data-b])':
 			return on.has('active') || on.has('b')
+		case ':is(div:hover)':
+			return on.has('hover')
+		case ':where([data-a])[data-b]':
+			return on.has('a') && on.has('b')
+		case ':FOCUS':
+			return on.has('focus')
 		case ':hover:not([data-a])':
 			return on.has('hover') && !on.has('a')
 		default:
@@ -78,7 +90,8 @@ function matches(condition: string, on: ReadonlySet<string>): boolean {
 
 function holds(condition: string, state: State): boolean {
 	if (condition === WIDE) return state.wide
-	if (condition === WIDER || condition === SUPPORTED) return true
+	if (condition === WIDER || condition === TIGHT || condition === SUPPORTED)
+		return true
 	if (condition.startsWith('parent'))
 		return matches(condition.slice(6), state.parent)
 	if (condition.startsWith('sibling'))

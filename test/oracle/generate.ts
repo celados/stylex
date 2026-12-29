@@ -1,6 +1,7 @@
 import {
 	type Styles,
 	SUPPORTED,
+	TIGHT,
 	type Value,
 	type Vars,
 	WIDE,
@@ -124,8 +125,12 @@ const SELF = [
 	':first-of-type',
 	':hover:not([data-a])',
 	':is(:active, [data-b])',
+	':is(div:hover)',
+	':where([data-a])[data-b]',
+	':FOCUS',
 	WIDE,
 	WIDER,
+	TIGHT,
 	SUPPORTED,
 ]
 const AROUND = [
@@ -139,7 +144,7 @@ const AROUND = [
 export type Case = {
 	/** What `props()` gets, in order. */
 	styles: Styles[]
-	/** For each style, keys whose value reaches it as an argument at run time. */
+	/** For each style, keys whose value reaches it as an argument at run time: `color`, `::before color`. */
 	dynamic: string[][]
 }
 
@@ -203,9 +208,15 @@ export function generate(seed: number, count: number): Case[] {
 		})
 		const dynamic = styles.map((style) =>
 			next() < 0.3
-				? Object.keys(style).filter(
-						(key) => !key.startsWith('::') && next() < 0.6,
-					)
+				? Object.entries(style)
+						.flatMap(([key, value]) =>
+							key.startsWith('::') && value !== null
+								? Object.keys(value)
+										.filter((inner) => inner !== 'content')
+										.map((inner) => `${key} ${inner}`)
+								: [key],
+						)
+						.filter(() => next() < 0.6)
 				: [],
 		)
 		return { styles, dynamic }
