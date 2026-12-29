@@ -14,6 +14,7 @@ import { packages, root } from './packages.ts'
 
 const cache = path.join(root, '.cache')
 const rootManifest = await Bun.file(path.join(root, 'package.json')).json()
+const top = (await $`git rev-parse --show-toplevel`.cwd(root).text()).trim()
 await mkdir(cache, { recursive: true })
 
 for (const { dir, out, manifest, upstream } of await packages()) {
@@ -37,7 +38,8 @@ for (const { dir, out, manifest, upstream } of await packages()) {
   const patches = path.join(dir, 'patches')
   for (const file of (await readdir(patches)).filter((f) => f.endsWith('.patch')).sort()) {
     if (!file.startsWith(prefix)) throw new Error(`${patches}/${file} does not target ${upstream.name}@${upstream.version}`)
-    await $`git apply --unsafe-paths --directory=${path.relative(root, out)} -p1 ${path.join(patches, file)}`.cwd(root)
+    // From the top of the work tree: in a subdirectory `git apply` skips the patch and exits 0.
+    await $`git apply --unsafe-paths --directory=${path.relative(top, out)} -p1 ${path.join(patches, file)}`.cwd(top)
     applied.push(file)
   }
 

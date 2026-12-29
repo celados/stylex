@@ -1,0 +1,21 @@
+{
+	"name": "celados-stylex",
+	"private": true,
+	"description": "Build repository for @celados/stylex and @celados/stylex-unplugin: upstream StyleX packages with Celados patches",
+	"license": "MIT",
+	"type": "module",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/celados/stylex.git"
+	},
+	"publishConfig": {
+		"access": "public",
+		"registry": "https://npm.celados.com"
+	},
+	"scripts": {
+		"repack": "bun scripts/repack.ts",
+		"verify": "bun scripts/verify.ts",
+		"release": "bun scripts/release.ts"
+	},
+	"packageManager": "bun@1.4.2"
+}

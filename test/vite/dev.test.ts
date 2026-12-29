@@ -1,0 +1,218 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { type Browser, chromium, type Page } from 'playwright'
+import { createServer } from 'vite'
+
+import { type Files, project } from './project.ts'
+
+let browser: Browser
+beforeAll(async () => {
+	browser = await chromium.launch({ channel: 'chromium' })
+})
+afterAll(() => browser.close())
+
+const S = `import * as stylex from '@stylexjs/stylex'\n`
+const MAIN = (imports: string) => `import '@stylexjs/stylex/sheet.css'
+${imports}
+import { card } from './card.ts'
+const box = document.createElement('div')
+box.id = 'card'
+box.className = card
+document.body.append(box)
+`
+const CARD = (color: string) =>
+	`${S}const s = stylex.create({ card: { color: ${color}, paddingTop: 4 } })\nexport const card = stylex.props(s.card).class ?? ''\n`
+const APP: Files = {
+	'main.ts': MAIN(`import './tone.stylex.ts'`),
+	'card.ts': CARD(`'var(--tone, green)'`),
+	'tone.stylex.ts': `${S}export const tone = stylex.defineVars({ '--tone': 'red' })\n`,
+	'size.ts': `${S}export const size = stylex.defineConsts({ big: '9px' })\n`,
+}
+
+const look = async (page: Page) => ({
+	color: await page
+		.locator('#card')
+		.evaluate((node) => getComputedStyle(node).color),
+	sheet: await page.evaluate(() =>
+		[...document.querySelectorAll('style[data-vite-dev-id*="sheet.css"]')]
+			.map((node) => node.textContent?.replace(/\/\*! stylex \w+ \*\//, ''))
+			.join(''),
+	),
+})
+
+/** What a server and a page that never saw an earlier version of the sources show. */
+async function clean(files: Files): ReturnType<typeof look> {
+	await using app = await project(files)
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('#card').waitFor({ state: 'attached' })
+		// Nothing arrives later that this page did not start with.
+		let last = await look(page)
+		for (let same = 0; same < 3;) {
+			await Bun.sleep(100)
+			const next = await look(page)
+			same = Bun.deepEquals(next, last) ? same + 1 : 0
+			last = next
+		}
+		return last
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}
+
+test('serves the sheet as plain CSS to a server that inlines it', async () => {
+	await using app = await project(APP)
+	const server = await createServer({
+		...app.config(),
+		server: { middlewareMode: true },
+	})
+	try {
+		await server.transformRequest('/main.ts')
+		await server.transformRequest('/card.ts')
+		const id = await server.pluginContainer.resolveId(
+			'@stylexjs/stylex/sheet.css',
+		)
+		const sheet = await server.transformRequest(`${id?.id}?direct`)
+		expect(sheet?.code).toContain('var(--tone, green)')
+		expect(sheet?.code).not.toContain('import.meta')
+	} finally {
+		await server.close()
+	}
+})
+
+test('updates open pages when a server renders with the new sheet first', async () => {
+	// The page takes the update itself, so no reload brings it the new sheet.
+	await using app = await project({
+		...APP,
+		'main.ts': `${APP['main.ts']}\nimport.meta.hot.accept('./tone.stylex.ts', () => {})`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('#card').waitFor({ state: 'attached' })
+		await app.write({
+			'tone.stylex.ts': `${S}export const tone = stylex.defineVars({ '--tone': 'blue' })\n`,
+		})
+		const sheet = await server.pluginContainer.resolveId(
+			'@stylexjs/stylex/sheet.css',
+		)
+		const sheets: string[] = []
+		for (let i = 0; i < 100 && !sheets.at(-1)?.includes('blue'); i++) {
+			await Bun.sleep(5)
+			const loaded = await server.transformRequest(`${sheet?.id}?direct`)
+			sheets.push(loaded?.code ?? '')
+		}
+		expect(sheets.at(-1)).toContain('blue')
+		await page.waitForFunction(
+			() =>
+				getComputedStyle(document.querySelector('#card') ?? document.body)
+					.color === 'rgb(0, 0, 255)',
+			undefined,
+			{ timeout: 5000 },
+		)
+	} finally {
+		await page.close()
+		await server.close()
+	}
+})
+
+type Step = { name: string; write?: Files; remove?: string[] }
+
+// Astra 3: what an earlier version of a file declared stayed in the page's sheet.
+const STEPS: Step[] = [
+	{ name: 'a changed style', write: { 'card.ts': CARD(`'blue'`) } },
+	{
+		name: 'the change undone',
+		write: { 'card.ts': CARD(`'var(--tone, green)'`) },
+	},
+	{
+		name: 'a changed variable',
+		write: {
+			'tone.stylex.ts': `${S}export const tone = stylex.defineVars({ '--tone': 'orange' })\n`,
+		},
+	},
+	{
+		name: 'a module that stops using StyleX',
+		write: { 'tone.stylex.ts': `export const tone = {}\n` },
+	},
+	{
+		name: 'the same module back',
+		write: { 'tone.stylex.ts': APP['tone.stylex.ts'] ?? '' },
+	},
+	{ name: 'a module no longer imported', write: { 'main.ts': MAIN('') } },
+	{ name: 'a deleted module', remove: ['tone.stylex.ts'] },
+	{
+		name: 'a renamed module',
+		write: {
+			'renamed.stylex.ts': `${S}export const tone = stylex.defineVars({ '--tone': 'purple' })\n`,
+			'main.ts': MAIN(`import './renamed.stylex.ts'`),
+		},
+	},
+	{
+		name: 'a constant read from another file',
+		write: {
+			'card.ts': `import { size } from './size.ts'\n${CARD(`'red', fontSize: size.big`)}`,
+		},
+	},
+	{
+		name: 'that constant changed',
+		write: {
+			'size.ts': `${S}export const size = stylex.defineConsts({ big: '21px' })\n`,
+		},
+	},
+	{
+		name: 'a style that does not compile',
+		write: { 'card.ts': CARD(`'red', colour: 'red'`) },
+	},
+	{ name: 'the error fixed', write: { 'card.ts': CARD(`'teal'`) } },
+]
+
+test('after every edit the page shows what a fresh start would', async () => {
+	await using app = await project(APP)
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const files: Record<string, string> = { ...APP }
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('#card').waitFor({ state: 'attached' })
+		expect(await look(page)).toEqual(await clean(files))
+		for (const step of STEPS) {
+			for (const name of step.remove ?? []) {
+				delete files[name]
+				await app.remove(name)
+			}
+			Object.assign(files, step.write)
+			await app.write(step.write ?? {})
+			if (step.name === 'a style that does not compile') {
+				await page.locator('vite-error-overlay').waitFor({ state: 'attached' })
+				continue
+			}
+			const want = await clean(files)
+			let got = await look(page).catch(() => undefined)
+			for (let i = 0; i < 60 && !Bun.deepEquals(got, want); i++) {
+				await Bun.sleep(100)
+				// The page may be in the middle of a reload.
+				got = await look(page).catch(() => undefined)
+			}
+			expect({ step: step.name, ...got }).toEqual({ step: step.name, ...want })
+		}
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 100_000)
