@@ -31,13 +31,49 @@ const APP: Files = {
 const look = async (page: Page) => ({
 	color: await page
 		.locator('#card')
-		.evaluate((node) => getComputedStyle(node).color),
-	sheet: await page.evaluate(() =>
-		[...document.querySelectorAll('style[data-vite-dev-id*="sheet.css"]')]
-			.map((node) => node.textContent?.replace(/\/\*! stylex \w+ \*\//, ''))
-			.join(''),
+		.evaluate((node) => getComputedStyle(node).color, undefined, {
+			timeout: 1000,
+		}),
+	// A page that starts to reload may never answer.
+	sheet: await within(
+		'reading the sheet',
+		page.evaluate(() =>
+			[...document.querySelectorAll('style[data-vite-dev-id*="sheet.css"]')]
+				.map((node) => node.textContent?.replace(/\/\*! stylex \w+ \*\//, ''))
+				.join(''),
+		),
+		2000,
 	),
 })
+
+/** The page may be reloading by itself, which a second reload cannot join. */
+async function reload(page: Page): Promise<void> {
+	for (let left = 5; ; left--)
+		try {
+			await page.reload()
+			return
+		} catch (error) {
+			if (left === 0) throw error
+			await Bun.sleep(100)
+		}
+}
+
+/** Fails by name what would otherwise use up the whole test's time. */
+async function within<T>(
+	what: string,
+	work: Promise<T>,
+	limit = 20_000,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`${what} takes too long`)), limit)
+	})
+	try {
+		return await Promise.race([work, late])
+	} finally {
+		clearTimeout(timer)
+	}
+}
 
 /** What a server and a page that never saw an earlier version of the sources show. */
 async function clean(files: Files): ReturnType<typeof look> {
@@ -61,8 +97,8 @@ async function clean(files: Files): ReturnType<typeof look> {
 		}
 		return last
 	} finally {
-		await page.close()
-		await server.close()
+		await within('closing the page', page.close())
+		await within('closing the server', server.close())
 	}
 }
 
@@ -70,7 +106,8 @@ test('serves the sheet as plain CSS to a server that inlines it', async () => {
 	await using app = await project(APP)
 	const server = await createServer({
 		...app.config(),
-		server: { middlewareMode: true },
+		// The sheet of this checkout is outside the project.
+		server: { middlewareMode: true, fs: { strict: false } },
 	})
 	try {
 		await server.transformRequest('/main.ts')
@@ -81,6 +118,8 @@ test('serves the sheet as plain CSS to a server that inlines it', async () => {
 		const sheet = await server.transformRequest(`${id?.id}?direct`)
 		expect(sheet?.code).toContain('var(--tone, green)')
 		expect(sheet?.code).not.toContain('import.meta')
+		const url = await server.transformRequest(`${id?.id}?url`)
+		expect(url?.code).toMatch(/export default ".*\/sheet\.css(?:\?t=\d+)?"/)
 	} finally {
 		await server.close()
 	}
@@ -202,7 +241,7 @@ test('after every edit the page shows what a fresh start would', async () => {
 				await page.locator('vite-error-overlay').waitFor({ state: 'attached' })
 				continue
 			}
-			const want = await clean(files)
+			const want = await within(`a fresh start for ${step.name}`, clean(files))
 			let got = await look(page).catch(() => undefined)
 			for (let i = 0; i < 60 && !Bun.deepEquals(got, want); i++) {
 				await Bun.sleep(100)
@@ -251,7 +290,7 @@ test('a module that imports the entry back is neither lost nor left behind', asy
 		] as const) {
 			await app.write(files)
 			await Bun.sleep(200)
-			await page.reload()
+			await reload(page)
 			await color(want)
 		}
 	} finally {
@@ -282,7 +321,7 @@ test('a page whose entry changes keeps nothing of the old one', async () => {
 			undefined,
 			{ timeout: 5000 },
 		)
-		await page.reload()
+		await reload(page)
 		await page.locator('#card').waitFor({ state: 'attached' })
 		await Bun.sleep(300)
 		expect((await look(page)).color).toBe('rgb(0, 128, 0)')
@@ -320,7 +359,7 @@ test('a page whose entry is in a cycle keeps its sheet when its HTML changes', a
 		await app.write({ 'index.html': `${html}<!-- edited -->` })
 		await Bun.sleep(500)
 		await red()
-		await page.reload()
+		await reload(page)
 		await Bun.sleep(300)
 		await red()
 	} finally {

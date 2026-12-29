@@ -20,7 +20,7 @@ export function isAssigned(module: Module, name: string): boolean {
 		const found = new Set<string>()
 		const visit = (node: Node): void => {
 			const target = targetOf(node)
-			for (const one of patternNames(target && unwrap(target))) found.add(one)
+			for (const one of patternNames(target)) found.add(one)
 			eachChild(node, visit)
 		}
 		visit(module.program)

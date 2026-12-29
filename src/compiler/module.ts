@@ -217,7 +217,10 @@ export function* patternNames(node: Node | null): Generator<string> {
 		case 'TSParameterProperty':
 			yield* patternNames(node.parameter)
 			return
-		default:
+		default: {
+			const inner = unwrap(node)
+			if (inner !== node) yield* patternNames(inner)
+		}
 	}
 }
 

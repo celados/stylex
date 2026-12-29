@@ -112,7 +112,9 @@ export function transformModule(
 		const binding = module.bindings.get(name)
 		if (binding?.kind !== 'value') continue
 		const { end, start } = binding.init
-		code.appendLeft(start, `/* @__PURE__ */ ${helper(FREEZE)}(`)
+		// What a call returns, something else may hold: the freeze then stays though the name goes.
+		const pure = calls(module, binding.init) ? '' : '/* @__PURE__ */ '
+		code.appendLeft(start, `${pure}${helper(FREEZE)}(`)
 		code.appendRight(end, ')')
 	}
 	// On the first line, so nothing below it moves.
@@ -134,6 +136,19 @@ export function transformModule(
 		rules: [...rules.values()],
 		files: [...files],
 	}
+}
+
+/** Whether evaluating the node runs a function of the program's. */
+function calls(module: Module, node: Node): boolean {
+	if (isFunction(node)) return false
+	if (node.type === 'CallExpression' && apiName(module, node.callee))
+		return false
+	if (/^(?:Call|New|TaggedTemplate)Expression$/.test(node.type)) return true
+	let found = false
+	eachChild(node, (child) => {
+		found ||= calls(module, child)
+	})
+	return found
 }
 
 const freeName = (code: string, name: string): string =>

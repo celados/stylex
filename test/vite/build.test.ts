@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { rename } from 'node:fs/promises'
 import { type Browser, chromium, type Page } from 'playwright'
 import { build, createBuilder, type InlineConfig, type Rollup } from 'vite'
 
@@ -158,7 +159,9 @@ describe('a build', () => {
 			for (const [i, tone] of ['red', 'teal'].entries()) {
 				if (i > 0)
 					await app.write({ 'tone.ts': `export const tone = '${tone}'` })
-				for (let n = 0; n < 200 && passes.length <= i; n++) await Bun.sleep(50)
+				// A pass for the files as they just were may still come first.
+				const isDone = () => passes.at(-1)?.includes(`color:${tone}`)
+				for (let n = 0; n < 200 && !isDone(); n++) await Bun.sleep(50)
 				expect(passes.at(-1)).toContain(`color:${tone}`)
 				await Bun.sleep(300)
 			}
@@ -221,6 +224,15 @@ const failure = (work: Promise<unknown>): Promise<string> =>
 		(error: unknown) => String(error),
 	)
 
+test('gives the URL of the whole sheet', async () => {
+	const out = await bundle({
+		'main.ts': `import sheet from '@stylexjs/stylex/sheet.css?url'\n${S}const s = stylex.create({ a: { color: 'red' } })\n${put('a', 's.a')}\nconsole.log(sheet)`,
+	})
+	const [sheet] = sheets(out)
+	expect(sheet && body(sheet)).toContain('color:red')
+	expect(out.map(body).join('')).toContain(`/${sheet?.fileName}`)
+})
+
 describe('a build stops', () => {
 	test('when an entry never loads the sheet', async () => {
 		const text = await failure(
@@ -239,6 +251,17 @@ describe('a build stops', () => {
 			}),
 		)
 		expect(text).toContain('without their stylesheet')
+	})
+
+	test('when a module takes the sheet as text', async () => {
+		for (const query of ['inline', 'raw'])
+			expect(
+				await failure(
+					bundle({
+						'main.ts': `${SHEET}import sheet from '@stylexjs/stylex/sheet.css?${query}'\n${S}const s = stylex.create({ a: { color: 'red' } })\n${put('a', 's.a')}\nconsole.log(sheet)`,
+					}),
+				),
+			).toMatch(/placeholder|cannot be imported/)
 	})
 
 	test('and points at the style it refuses', async () => {
@@ -392,6 +415,83 @@ describe('a server build', () => {
 		expect(await failure(rounds(app, ['client', 'ssr']))).toContain(
 			'Only the server renders',
 		)
+	})
+
+	// Astra 4 and 5: a client of an earlier builder says something only while its files are there.
+	describe('after another builder', () => {
+		const FILES = {
+			'card.ts': CARD,
+			'client.ts': `${SHEET}import { card } from './card.ts'\nconsole.log(card)`,
+			'web.ts': `${SHEET}console.log('no card here')`,
+			'server.ts': `${SHEET}import { card } from './card.ts'\nexport { card }`,
+		}
+		/** Builds with a plugin of its own, and returns the warnings. */
+		const make = async (
+			app: Awaited<ReturnType<typeof project>>,
+			environments: Record<string, string>,
+			write = true,
+		) => {
+			const warnings: string[] = []
+			const builder = await createBuilder({
+				...app.config(),
+				builder: {},
+				environments: Object.fromEntries(
+					Object.entries(environments).map(([name, input]) => [
+						name,
+						{
+							consumer: name === 'ssr' ? 'server' : 'client',
+							build: {
+								write,
+								outDir: name === 'ssr' ? 'server' : 'dist',
+								emptyOutDir: true,
+								ssr: name === 'ssr',
+								rollupOptions: {
+									input: `${app.root}/${input}`,
+									onLog: (_, log) => void warnings.push(log.message),
+								},
+							},
+						},
+					]),
+				),
+			})
+			for (const name of Object.keys(environments)) {
+				const environment = builder.environments[name]
+				if (environment) await builder.build(environment)
+			}
+			return warnings.join('\n')
+		}
+
+		test('its client counts while its files are there', async () => {
+			await using app = await project(FILES)
+			await make(app, { client: 'web.ts' })
+			expect(await failure(make(app, { ssr: 'server.ts' }))).toContain(
+				'Only the server renders these modules',
+			)
+			await make(app, { client: 'client.ts' })
+			expect(await make(app, { ssr: 'server.ts' })).toBe('')
+		})
+		test('not when another client was written over them', async () => {
+			await using app = await project(FILES)
+			await make(app, { client: 'client.ts' })
+			expect(
+				await failure(make(app, { web: 'web.ts', ssr: 'server.ts' })),
+			).toContain('Only the server renders these modules')
+		})
+		test('not when they never were on disk', async () => {
+			await using app = await project(FILES)
+			await make(app, { client: 'client.ts' }, false)
+			expect(
+				await failure(make(app, { web: 'web.ts', ssr: 'server.ts' })),
+			).toContain('Only the server renders these modules')
+		})
+		test('and it says when there is nothing to compare with', async () => {
+			await using app = await project(FILES)
+			const none = 'No client build to compare with'
+			expect(await make(app, { ssr: 'server.ts' })).toContain(none)
+			await make(app, { client: 'client.ts' })
+			await rename(`${app.root}/dist`, `${app.root}/moved`)
+			expect(await make(app, { ssr: 'server.ts' })).toContain(none)
+		})
 	})
 
 	// A package can be another module on the server, and the constant with it.

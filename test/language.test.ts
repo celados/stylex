@@ -90,6 +90,31 @@ describe('refuses', () => {
 			'is changed',
 		],
 		[
+			'a function that is replaced through a pattern and a cast',
+			`function f() { return 'red' }\n;[(f as any)] = [() => 'blue']\n${style('color: f()')}`,
+			'is changed',
+		],
+		[
+			'an object only a function keeps',
+			`const f = (() => { const p = { color: 'red' }; return () => p })()\n${style('color: f().color')}`,
+			'keeps `p`',
+		],
+		[
+			'a constant taken from an object only a function keeps',
+			`const f = (() => { const p = { color: 'red' }; return () => p })()\nconst c = f()\n${style('color: c.color')}`,
+			'keeps `p`',
+		],
+		[
+			'a function that goes on after its return',
+			`const read = () => 'red'\nconst f = () => { return read()\nfunction read() { return 'blue' } }\n${style('color: f()')}`,
+			'may only declare constants and return',
+		],
+		[
+			'a function whose parameter another one changes',
+			`const make = (c) => ({ get: () => c, set: (v) => { c = v } })\nconst f = make('red')\n${style('color: f.get()')}`,
+			'keeps `c`',
+		],
+		[
 			'a constant read before it is declared, inside a function',
 			`const f = () => { const a = b; const b = 'red'; return a }\n${style('color: f()')}`,
 			'before it is declared',
@@ -303,6 +328,20 @@ describe('a constant a style reads', () => {
 			['red'],
 		])
 	})
+	test('may be kept by a function, when it has a name of its own', async () => {
+		const { code, rules } = await compile(
+			`${S}const sizes = { big: 9 }\nconst from = (all) => (name) => all[name]\nconst size = from(sizes)\n${style(`width: size('big')`)}\nexport const change = () => { sizes.big = 3 }`,
+		)
+		expect(rules[0]?.css).toContain('width:9px')
+		expect(run(code)['change']).toThrow()
+	})
+	test('stays frozen in a bundle that drops its name', async () => {
+		const { code } = await compile(
+			`${S}const list = (x) => [x]\nconst fresh = { a: 'red' }\nconst made = list('red')\n${style('color: made[0], backgroundColor: fresh.a')}`,
+		)
+		expect(code).toContain(`const made = __stylexFreeze(`)
+		expect(code).toContain(`const fresh = /* @__PURE__ */ __stylexFreeze(`)
+	})
 	test('leaves the ones no style reads alone', async () => {
 		const { code } = await compile(
 			`${S}const p = { color: 'red' }\nconst state = { open: false }\n${style('color: p.color')}\nstate.open = true\nexport const result = state.open`,
@@ -404,6 +443,35 @@ describe('a dynamic style', () => {
 		const { half, result } = run(code)
 		expect(result).toEqual(['20px', '20', '20', '2000%'])
 		expect(half).toThrow('not CSS')
+	})
+
+	test('takes for a registered variable what the browser would', async () => {
+		const { code } =
+			await compile(`${S}const v = stylex.defineVars({ w: stylex.types.length(5), t: stylex.types.time('2s'), a: stylex.types.angle('30deg'), i: stylex.types.integer(7) })
+			const s = stylex.create({ w: (x) => ({ [v.w]: x }), t: (x) => ({ [v.t]: x }), a: (x) => ({ [v.a]: x }), i: (x) => ({ [v.i]: x }), plain: (x) => ({ tabSize: x }) })
+			export const set = (name, x) => Object.values(stylex.props(s[name](x)).style)[0]
+		`)
+		const { set } = run(code)
+		const given = (name: string, x: unknown): unknown =>
+			typeof set === 'function' ? set(name, x) : undefined
+		expect([given('t', 0), given('a', 0), given('w', 0)]).toEqual([
+			'0s',
+			'0deg',
+			'0px',
+		])
+		expect([given('w', '20px'), given('w', '0'), given('i', '3')]).toEqual([
+			'20px',
+			'0',
+			'3',
+		])
+		expect(given('plain', '4')).toBe('4')
+		for (const [name, x] of [
+			['w', '20'],
+			['t', 1],
+			['a', '0'],
+			['i', '1.5'],
+		] as const)
+			expect(() => given(name, x)).toThrow('not CSS')
 	})
 
 	test('takes back a property for null and undefined, as a static null does', async () => {
@@ -625,4 +693,98 @@ describe('a conditional variable', () => {
 				sheet.indexOf(`${name}:second`),
 			)
 	})
+})
+
+// A browser drops a value of another type and says nothing.
+describe('a registered variable', () => {
+	const set = (type: string, value: string) =>
+		refuse(
+			`const v = stylex.defineVars({ a: stylex.types.${type} })\nexport const t = stylex.createTheme(v, { a: ${JSON.stringify(value)} })`,
+		)
+	const length = 'length(5)'
+	const time = `time('1s')`
+	const angle = `angle('1deg')`
+	const color = `color('red')`
+	for (const [type, value] of [
+		[length, 'calc(100% - 10px)'],
+		[length, 'min(20%, 50%)'],
+		[length, '1fr'],
+		[length, '20dp'],
+		[length, '20.px'],
+		[length, 'auto'],
+		[length, '#fff'],
+		[length, '1px 2px'],
+		[length, 'calc(2 * 3)'],
+		[length, 'var(--品牌, 20)'],
+		[length, 'var(--a\\,b, 20)'],
+		[length, 'var(--a, calc(1% + 2px))'],
+		['percentage(0.1)', 'calc(1px + 2%)'],
+		[time, 'calc(1px * 2)'],
+		[angle, 'max(1s, 2s)'],
+		[color, 'red blue'],
+		[color, 'var(--x, 3px)'],
+		[color, 'redd'],
+		[color, 'linear-gradient(red, blue)'],
+		[angle, 'calc(1turn / 90deg)'],
+		[angle, 'calc(90deg + 15)'],
+		['number(1)', 'calc(100% - 20%)'],
+		['number(1)', 'calc(var(--n, 2px) * 3)'],
+		[length, 'clamp(2px, var(--min, 10%), 20px)'],
+	] as const)
+		test(`(${type}) cannot be \`${value}\``, async () => {
+			expect(await set(type, value)).toContain('is not a')
+		})
+	for (const [type, value] of [
+		[length, 'calc(10px * -2 + 1.5rem)'],
+		[length, 'clamp(1rem, 2vw + 1rem, 3cqi)'],
+		[length, 'calc(1px * sin(30deg))'],
+		[length, 'calc(var(--n) * 1px)'],
+		[length, 'calc(var(--品牌2, 3) * var(--size-2))'],
+		[length, 'var(--品牌, 20px)'],
+		[length, 'env(safe-area-inset-top, 0px)'],
+		[length, 'inherit'],
+		[length, '1e3px'],
+		['lengthPercentage(5)', 'calc(100% - 10px)'],
+		['number(1)', 'calc(1 / 3)'],
+		['integer(1)', 'calc(1 + 3)'],
+		[time, 'calc(var(--n) * 100ms)'],
+		[angle, 'atan2(1px, 2px)'],
+		[angle, 'calc(1turn / 4)'],
+		[angle, 'calc(360deg * (100vw / 1440px))'],
+		[color, 'color-mix(in oklab, red 20%, blue)'],
+		[color, 'light-dark(red, var(--x, #fff))'],
+		[`image('url(a.png)')`, 'linear-gradient(red 10%, blue)'],
+		[`transformList('none')`, 'scale(1) rotate(3deg)'],
+	] as const)
+		test(`(${type}) can be \`${value}\``, async () => {
+			expect(await set(type, value)).toBe('compiled')
+		})
+})
+
+test('a query is only exclusive with another when each feature has to hold', async () => {
+	const order = async (first: string) => {
+		const { rules } = await compile(
+			`${S}${style(`color: { '${first}': 'red', '@media (orientation: landscape)': 'blue' }`)}`,
+		)
+		const [red, blue] = ['red', 'blue'].map(
+			(color) => rules.find((rule) => rule.css.includes(color))?.priority ?? 0,
+		)
+		return (blue ?? 0) - (red ?? 0)
+	}
+	expect(await order('@media (orientation: portrait)')).toBe(0)
+	for (const first of [
+		'@media NOT (orientation: portrait)',
+		'@media (orientation: portrait) OR (width > 0px)',
+		'@media (orientation: portrait), print',
+	])
+		expect(await order(first)).toBeGreaterThan(0)
+})
+
+test('the space that ends an escape is not the one between two selectors', async () => {
+	const { rules } = await compile(
+		`${S}${style(`color: { ':is(.\\\\32  div:hover)': 'blue', ':is(.\\\\32 x)': 'red' }`)}`,
+	)
+	const text = rules.map((rule) => rule.css).join('\n')
+	expect(text).toContain(':is(.\\32  div:hover)')
+	expect(text).toContain(':is(.\\32 x)')
 })

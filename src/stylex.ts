@@ -151,6 +151,23 @@ export function __stylexFreeze<T>(value: T): T {
 	return value
 }
 
+/** A number the way its property takes it, if it takes one like it. */
+function numberText(value: number, unit: string): string | undefined {
+	if (!Number.isFinite(value) || unit === '!') return undefined
+	if (unit === '%') return `${value * 100}%`
+	if (unit === '#') return Number.isInteger(value) ? `${value}` : undefined
+	// Only zero is the same in every unit.
+	if (unit.startsWith('0')) return value === 0 ? unit : undefined
+	return unit === '-' ? `${value}` : `${value}${unit}`
+}
+
+/** A registered variable drops a string of digits that lacks its unit. */
+function isTypedText(text: string, unit: string): boolean {
+	if (!/^\s*[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?\s*$/i.test(text)) return true
+	if (unit === '#') return /^\s*[+-]?\d+\s*$/.test(text)
+	return unit === '' || (unit === 'px' && Number(text) === 0)
+}
+
 /**
  * What a compiled dynamic style calls. `values` holds each authored expression, already evaluated
  * once; an absent one declares nothing, like a `null` written in a style.
@@ -162,24 +179,18 @@ export function __stylexDynamic(
 ): readonly [Record<string, string | null | true>, Record<string, string>] {
 	const styles = { ...base }
 	const variables: Record<string, string> = {}
-	for (const [key, className, variable, index, unit] of slots) {
+	for (const [key, className, variable, index, slot] of slots) {
 		const value = values[index]
 		if (value === null || value === undefined || value === false) continue
 		const known = styles[key]
 		styles[key] =
 			typeof known === 'string' ? `${known} ${className}` : className
-		if (typeof value === 'number') {
-			if (
-				unit === '!' ||
-				!Number.isFinite(value) ||
-				(unit === '#' && !Number.isInteger(value))
-			)
-				throw new Error(`stylex: \`${key}: ${value}\` is not CSS.`)
-			variables[variable] =
-				unit === '%' ? `${value * 100}%` : `${value}${unit === '#' ? '' : unit}`
-			continue
-		}
-		const text = String(value)
+		const isTyped = slot.startsWith('=')
+		const unit = isTyped ? slot.slice(1) : slot
+		const text =
+			typeof value === 'number' ? numberText(value, unit) : String(value)
+		if (text === undefined || (isTyped && !isTypedText(text, unit)))
+			throw new Error(`stylex: \`${key}: ${text ?? value}\` is not CSS.`)
 		// It would act on the variable that carries the value, not on the property.
 		if (/^\s*(?:inherit|initial|revert(?:-layer)?|unset)\s*$/i.test(text))
 			throw new Error(

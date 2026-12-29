@@ -19,7 +19,7 @@ import {
 	type Chain,
 	cssValue,
 	NAMES_PROPERTIES,
-	numbersOf,
+	valuesOf,
 	QUOTED,
 } from './value.ts'
 
@@ -68,11 +68,13 @@ type Placed = {
 
 /** The unit slot of a value that names properties; the runtime writes them as CSS does. */
 const PROPERTY_NAMES = '-'
+/** Before the unit of a registered variable, whose value the browser checks. */
+const TYPED = '='
 /** The unit slot of what takes no number. */
 const NO_NUMBER = '!'
 
 function slotUnit(key: string, type: Type | undefined): string {
-	if (type) return type.unit ?? NO_NUMBER
+	if (type) return `${TYPED}${type.unit ?? NO_NUMBER}`
 	if (NAMES_PROPERTIES.has(key)) return PROPERTY_NAMES
 	const { unit } = property(key)
 	return unit === 'invalid' ? NO_NUMBER : unit === 'none' ? '' : unit
@@ -255,7 +257,7 @@ function atom(key: string, place: Placed, emit: (rule: Rule) => void): string {
 			),
 			priority: rank * RANK + weight + order / 10_000,
 			property: name,
-			numbers: isUntyped ? [[name, undefined]] : numbersOf(name, css),
+			values: isUntyped ? [[name, undefined]] : valuesOf(name, css),
 		}
 		compiled.set(id, rule)
 	}

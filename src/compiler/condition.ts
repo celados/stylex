@@ -308,11 +308,12 @@ export function isCondition(key: string): boolean {
 }
 
 export function condition(raw: string): Condition {
-	// Outside strings, white space only separates.
+	// Outside strings, white space only separates; the one that ends an escape is part of it.
 	const text = raw
 		.trim()
-		.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\s+/g, (_, quoted) =>
-			typeof quoted === 'string' ? quoted : ' ',
+		.replace(
+			/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\[\da-f]{1,6} |\\[^\s])|\s+/gi,
+			(_, kept) => (typeof kept === 'string' ? kept : ' '),
 		)
 	let found = cache.get(text)
 	if (!found) {
@@ -403,6 +404,10 @@ export function branches<Value>(
 const ONE_VALUE =
 	/^(?:prefers-[a-z-]+|forced-colors|inverted-colors|orientation|hover|pointer|display-mode|scripting|update)$/
 
+/** A query that holds only when each of its features does. */
+const ALL_OF =
+	/^@media (?:(?:only )?(?:all|print|screen) and )?\([^()]*\)(?: and \([^()]*\))*$/
+
 /** Whether two conditions visibly never hold at once, so that which one wins cannot matter. */
 export function exclusive(a: string, b: string): boolean {
 	if (a === `:not(${b})` || b === `:not(${a})`) return true
@@ -413,8 +418,7 @@ export function exclusive(a: string, b: string): boolean {
 	const name = (m: RegExpExecArray) => m[1]?.toLowerCase()
 	const value = (m: RegExpExecArray) => (m[2] ?? m[3] ?? m[4])?.toLowerCase()
 	if (x && y) return name(x) === name(y) && value(x) !== value(y)
-	if (!a.startsWith('@media') || !b.startsWith('@media')) return false
-	if (/\b(?:not|or)\b|,/.test(a + b)) return false
+	if (!ALL_OF.test(a) || !ALL_OF.test(b)) return false
 	const features = (text: string) =>
 		new Map(
 			[...text.matchAll(/\(\s*([a-z-]+)\s*:\s*([a-z-]+)\s*\)/g)].map((m) => [

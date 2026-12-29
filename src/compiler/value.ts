@@ -1,7 +1,9 @@
 import type { Type } from './globals.ts'
-import type { VariableNumber } from './rule.ts'
+import type { VariableValue } from './rule.ts'
 
+import { isColorName } from './color-names.ts'
 import { StylexError } from './error.ts'
+import { ANY, kindOf } from './kind.ts'
 import { kebab, property } from './properties.ts'
 
 export type Token = {
@@ -189,7 +191,11 @@ export function checked(key: string, value: string): Token[] {
 
 /** Substituted when the element is styled, long after the declaration was accepted. */
 const LATE = /\b(?:var|env|attr)\(/i
-const VAR = /^var\(\s*(--[\w-]+)\s*\)$/
+/** A custom property's name, in any script and with escapes. */
+const NAME = String.raw`--(?:[\w-]|[^\0-\x7f]|\\[^\n])+`
+const VAR = new RegExp(String.raw`^var\(\s*(${NAME})\s*\)$`, 'i')
+/** `var(--x, …)`, `env(x, …)`: what stands in for the missing one. */
+const SUBSTITUTED = /^(?:var|env|attr)\([^,]*(?:,(.*))?\)$/is
 
 /** `var(--a, var(--b, last))`; the last value is completed as the property's own would be. */
 export class Chain {
@@ -244,53 +250,68 @@ export function firstThatWorks(
 	return [new Chain(names, last), ...values.slice(0, first).reverse()]
 }
 
-const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(%|[a-z]*)$/i
+/** What a declaration may give a variable: one value, or each of `firstThatWorks`. */
+export const valuesOf = (name: string, css: string): VariableValue[] =>
+	name.startsWith('--')
+		? css.split(`;${name}:`).map((value) => [name, value.trim()] as const)
+		: []
 
-/** The numbers among what a declaration may give a variable, fallbacks included. */
-export function numbersOf(name: string, css: string): VariableNumber[] {
-	if (!name.startsWith('--')) return []
-	return css.split(`;${name}:`).flatMap((declared) => {
-		let value = declared.trim()
-		for (
-			let inner: string | undefined = value;
-			inner !== undefined;
-			inner = /^var\(\s*--[\w-]+\s*,(.*)\)$/is.exec(value)?.[1]?.trim()
+const NUMBER = /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?(%|[a-z]*)$/i
+const KEYWORD = /^(?:inherit|initial|revert(?:-layer|-rule)?|unset)$/i
+/** The functions that give a value of the type; the numeric ones are computed. */
+const FUNCTIONS: Record<string, RegExp> = {
+	'<color>':
+		/^(?:color|color-mix|contrast-color|device-cmyk|hsla?|hwb|lab|lch|light-dark|oklab|oklch|rgba?)\(/i,
+	'<image>':
+		/^(?:(?:-webkit-)?(?:cross-fade|image-set)|(?:repeating-)?(?:conic|linear|radial)-gradient|element|image|paint|src|url)\(/i,
+	'<transform-function>':
+		/^(?:matrix(?:3d)?|perspective|(?:rotate|scale|translate)(?:3d|x|y|z)?|skew[xy]?)\(/i,
+	'<url>': /^(?:src|url)\(/i,
+}
+/** What a registered numeric type is, as `kindOf` says it. */
+const KINDS: Record<string, string> = {
+	'<angle>': 'angle',
+	'<integer>': '',
+	'<length>': 'length',
+	'<length-percentage>': 'length',
+	'<number>': '',
+	'<percentage>': '%',
+	'<resolution>': 'resolution',
+	'<time>': 'time',
+}
+
+/**
+ * Whether a registered variable can take the value. A browser drops one that is of another type
+ * and says nothing; so what is visibly of another stops the build. The rest is left to it.
+ */
+export function fits(syntax: string, value: string): boolean {
+	const parts = tokens(value.trim()).filter(({ kind }) => kind !== 'space')
+	const isLate = parts.some(({ text }) => LATE.test(text))
+	const isList = syntax === '<transform-list>'
+	if (parts.length > 1 && !isLate && !isList) return false
+	const wanted = KINDS[syntax]
+	return parts.every(({ kind, text }) => {
+		const late = SUBSTITUTED.exec(text)
+		if (late) return late[1] === undefined || fits(syntax, late[1])
+		if (ANY.test(text)) return true
+		if (parts.length === 1 && KEYWORD.test(text)) return true
+		if (wanted === undefined)
+			return kind === 'function'
+				? (FUNCTIONS[isList ? '<transform-function>' : syntax]?.test(text) ??
+						true)
+				: syntax === '<color>'
+					? kind === 'word' && isColorName(text)
+					: isList && /^none$/i.test(text)
+		if (kind === 'word') {
+			if (syntax === '<integer>') return /^[+-]?\d+$/.test(text)
+			if (!NUMBER.test(text)) return false
+			if (wanted === 'length' && Number(text) === 0) return true
+			if (wanted === 'resolution' && text.startsWith('-')) return false
+		}
+		const found = kindOf(
+			text,
+			syntax.includes('percentage') ? wanted : undefined,
 		)
-			value = inner
-		return NUMBER.test(value) ? [[name, value] as const] : []
+		return found === undefined || found === wanted
 	})
 }
-
-/** Whether a registered variable takes the value; only a number is judged. */
-export function fits(syntax: string, value: string): boolean {
-	const unit = NUMBER.exec(value)?.[1]?.toLowerCase()
-	if (unit === undefined) return true
-	switch (syntax) {
-		case '<number>':
-			return unit === ''
-		case '<integer>':
-			return /^[+-]?\d+$/.test(value)
-		case '<percentage>':
-			return unit === '%'
-		case '<length-percentage>':
-			return unit === '%' || isLength(unit, value)
-		case '<length>':
-			return isLength(unit, value)
-		case '<angle>':
-			return ANGLE.test(unit)
-		case '<time>':
-			return TIME.test(unit)
-		case '<resolution>':
-			return RESOLUTION.test(unit)
-		default:
-			return false
-	}
-}
-
-const ANGLE = /^(?:deg|grad|rad|turn)$/
-const TIME = /^m?s$/
-const RESOLUTION = /^(?:dpi|dpcm|dppx|x)$/
-const isLength = (unit: string, value: string): boolean =>
-	unit === ''
-		? Number(value) === 0
-		: ![ANGLE, TIME, RESOLUTION, /%/].some((other) => other.test(unit))

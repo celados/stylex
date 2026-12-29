@@ -125,6 +125,9 @@ type Scope = {
 /** A local that is declared further down: reading it now throws in JavaScript. */
 const NOT_YET = Symbol('not yet')
 
+const ONLY_CONSTANTS =
+	'A function used in styles may only declare constants and return.'
+
 const refuse = (message: string): never => {
 	throw new StylexError(message)
 }
@@ -159,6 +162,7 @@ export class Evaluator {
 			const found = this.collect(module, () => this.#bind(module, name))
 			const binding = module.bindings.get(name)
 			if (binding?.kind === 'value') {
+				this.#refuseRemembered(name, found)
 				const init = unwrap(binding.init)
 				if (init.type === 'CallExpression' && apiName(module, init.callee)) {
 					refuseForeign(module, found)
@@ -179,6 +183,40 @@ export class Evaluator {
 		} finally {
 			this.#running.delete(id)
 		}
+	}
+
+	/**
+	 * A function kept in a constant remembers the names around it, and nothing can freeze those:
+	 * each has to be a value that stays, or an object frozen where it is declared.
+	 */
+	#refuseRemembered(name: string, { frozen, value }: Evaluated): void {
+		const kept = new Set<object>()
+		const keep = (one: unknown): void => {
+			if (!isMutable(one) || kept.has(one)) return
+			kept.add(one)
+			for (const inner of Object.values(one)) keep(inner)
+		}
+		keep(value)
+		for (const id of frozen.keys()) keep(this.program.values.get(id)?.value)
+		const seen = new Set<object>()
+		const visit = (one: unknown, local?: string): void => {
+			if (one instanceof Fn) {
+				if (seen.has(one)) return
+				seen.add(one)
+				const { body, params, scope } = one
+				for (const [own, held] of scope.locals ?? []) {
+					const names = new Set([own])
+					if (![body, ...params].some((node) => mentions(node, names))) continue
+					if (isAssigned(scope.module, own)) refuseHeld(name, own)
+					visit(held, own)
+				}
+			} else if (isMutable(one) && !seen.has(one)) {
+				seen.add(one)
+				if (local !== undefined && !kept.has(one)) refuseHeld(name, local)
+				for (const inner of Object.values(one)) visit(inner, local)
+			}
+		}
+		visit(value)
 	}
 
 	/** Runs `evaluate`, collecting its rules and files apart from the surrounding value's. */
@@ -603,6 +641,13 @@ export class Evaluator {
 		if (fn.body.type !== 'BlockStatement')
 			return this.expression(fn.body, scope)
 		const { body } = fn.body
+		// All of it first: what stands after the return can still declare a name the rest reads.
+		for (const [i, { type }] of body.entries())
+			if (
+				type !== 'VariableDeclaration' &&
+				(type !== 'ReturnStatement' || i !== body.length - 1)
+			)
+				return refuse(ONLY_CONSTANTS)
 		// A scope of its own: a function in a default does not see the body's names.
 		const own = new Map(locals)
 		const inner: Scope = { ...scope, locals: own }
@@ -619,9 +664,7 @@ export class Evaluator {
 				statement.type !== 'VariableDeclaration' ||
 				statement.kind !== 'const'
 			)
-				return refuse(
-					'A function used in styles may only declare constants and return.',
-				)
+				return refuse(ONLY_CONSTANTS)
 			for (const d of statement.declarations) {
 				if (d.id.type !== 'Identifier' || !d.init)
 					return refuse('Destructuring cannot be evaluated.')
@@ -838,8 +881,13 @@ export function refuseForeign(module: Module, { frozen }: Evaluated): void {
 			)
 }
 
-const isMutable = (value: unknown): boolean =>
+const isMutable = (value: unknown): value is object =>
 	(Array.isArray(value) || isPlain(value)) && !isDeclared(value)
+
+const refuseHeld = (name: string, local: string): never =>
+	refuse(
+		`\`${name}\` keeps \`${local}\`, which code can change where no style sees it. Declare \`${local}\` as a constant at the top level.`,
+	)
 
 const constants = new WeakSet<object>()
 
