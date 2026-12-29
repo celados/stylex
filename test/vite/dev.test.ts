@@ -166,6 +166,50 @@ test('updates open pages when a server renders with the new sheet first', async 
 	}
 })
 
+// Storybook ran its whole preview again for every story it opened.
+test('a page that links the sheet by its URL gets new styles without running again', async () => {
+	await using app = await project({
+		...APP,
+		'main.ts': `import href from '@stylexjs/stylex/sheet.css?url'
+const link = document.createElement('link')
+link.rel = 'stylesheet'
+link.href = href
+document.head.append(link)
+document.body.dataset.runs = String(Number(sessionStorage.runs ?? 0) + 1)
+sessionStorage.runs = document.body.dataset.runs
+link.onload = async () => {
+	const { card } = await import('./card.ts')
+	document.body.insertAdjacentHTML('beforeend', '<div id="card" class="' + card + '"></div>')
+}
+`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const color = (want: string) =>
+		page.waitForFunction(
+			(expected) => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === expected
+			},
+			want,
+			{ timeout: 5000 },
+		)
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await color('rgb(0, 128, 0)')
+		// Longer than the server waits before it tells the pages.
+		await Bun.sleep(300)
+		expect(await page.locator('body').getAttribute('data-runs')).toBe('1')
+	} finally {
+		await page.close()
+		await server.close()
+	}
+})
+
 type Step = { name: string; write?: Files; remove?: string[] }
 
 // Astra 3: what an earlier version of a file declared stayed in the page's sheet.

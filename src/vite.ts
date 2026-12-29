@@ -492,8 +492,11 @@ function devSheet(server: ViteDevServer, current: () => string): DevSheet {
 		told = now
 		if (now === seen) return
 		invalidate()
+		// A page takes an update where the sheet runs as a module or as a stylesheet (`?direct`).
+		// `?url` is only its address, which stays: Vite would run every module above it again, or
+		// reload the page.
 		for (const { environment, node } of nodes())
-			if (environment.config.consumer === 'client')
+			if (environment.config.consumer === 'client' && node.isSelfAccepting)
 				await environment.reloadModule(node)
 	}
 	const report = (error: unknown) => server.config.logger.error(String(error))

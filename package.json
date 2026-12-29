@@ -1,6 +1,6 @@
 {
 	"name": "@celados/stylex",
-	"version": "1.0.0-alpha.1",
+	"version": "1.0.0-alpha.2",
 	"description": "StyleX for Vite: a compiler that evaluates styles at build time into one ordered stylesheet, and the runtime that merges them.",
 	"license": "MIT",
 	"repository": {
