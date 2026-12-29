@@ -210,6 +210,43 @@ link.onload = async () => {
 	}
 })
 
+// Vitest's browser mode is such a server.
+test('a page gets the styles of a lazily loaded module without hot updates', async () => {
+	await using app = await project({
+		...APP,
+		'main.ts': `import '@stylexjs/stylex/sheet.css'
+import { size } from './size.ts'
+document.body.dataset.runs = String(Number(sessionStorage.runs ?? 0) + 1)
+sessionStorage.runs = document.body.dataset.runs
+setTimeout(async () => {
+	const { card } = await import('./card.ts')
+	document.body.insertAdjacentHTML('beforeend', '<div id="card" class="' + card + '"></div>')
+}, 300)
+`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1', hmr: false },
+	})
+	const page = await browser.newPage()
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.waitForFunction(
+			() => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === 'rgb(0, 128, 0)'
+			},
+			undefined,
+			{ timeout: 5000 },
+		)
+		expect(await page.locator('body').getAttribute('data-runs')).toBe('1')
+	} finally {
+		await page.close()
+		await server.close()
+	}
+})
+
 type Step = { name: string; write?: Files; remove?: string[] }
 
 // Astra 3: what an earlier version of a file declared stayed in the page's sheet.

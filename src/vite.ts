@@ -457,6 +457,8 @@ type DevSheet = {
 }
 
 const EVENT = 'stylex:sheet'
+/** Tells a page without hot updates that its sheet is old. */
+const STALE = 'stylex:stale'
 /** Longer than a transformed module takes to have its imports recorded. */
 const QUIET = 50
 
@@ -492,6 +494,13 @@ function devSheet(server: ViteDevServer, current: () => string): DevSheet {
 		told = now
 		if (now === seen) return
 		invalidate()
+		// Vite then updates nothing (Vitest's browser mode), so the sheet runs itself again.
+		if (server.config.server.hmr === false) {
+			for (const environment of Object.values(server.environments))
+				if (environment.config.consumer === 'client')
+					environment.hot.send(STALE)
+			return
+		}
 		// A page takes an update where the sheet runs as a module or as a stylesheet (`?direct`).
 		// `?url` is only its address, which stays: Vite would run every module above it again, or
 		// reload the page.
@@ -529,7 +538,13 @@ const HANDSHAKE: Plugin = {
 		const seen = /\/\*! stylex (\w+) \*\//.exec(code)?.[1]
 		if (seen === undefined) return null
 		return {
-			code: `${code}\nimport.meta.hot?.send('${EVENT}', '${seen}')`,
+			code: `${code}
+import.meta.hot?.on('${STALE}', () => {
+	const url = new URL(import.meta.url)
+	url.searchParams.set('t', Date.now())
+	return import(/* @vite-ignore */ url.href)
+})
+import.meta.hot?.send('${EVENT}', '${seen}')`,
 			map: null,
 		}
 	},
