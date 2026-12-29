@@ -159,7 +159,9 @@ describe('a build', () => {
 			for (const [i, tone] of ['red', 'teal'].entries()) {
 				if (i > 0)
 					await app.write({ 'tone.ts': `export const tone = '${tone}'` })
-				for (let n = 0; n < 200 && passes.length <= i; n++) await Bun.sleep(50)
+				// A pass for the files as they just were may still come first.
+				const isDone = () => passes.at(-1)?.includes(`color:${tone}`)
+				for (let n = 0; n < 200 && !isDone(); n++) await Bun.sleep(50)
 				expect(passes.at(-1)).toContain(`color:${tone}`)
 				await Bun.sleep(300)
 			}
