@@ -1,11 +1,18 @@
-import type { Rule } from './rule.ts'
+import type { Rule, VariableNumber } from './rule.ts'
 
 import { branches, type Leaf } from './condition.ts'
 import { StylexError } from './error.ts'
 import { hash } from './hash.ts'
 import { kebab, mergeKey, property, styleKey } from './properties.ts'
-import { Fallbacks, NUMBER } from './style.ts'
-import { Chain, checked, cssValue, typedNumber } from './value.ts'
+import { Fallbacks } from './style.ts'
+import {
+	Chain,
+	checked,
+	cssValue,
+	fits,
+	numbersOf,
+	typedNumber,
+} from './value.ts'
 
 /** A `stylex.types.*` value: the variable is registered, so it can be animated and is checked. */
 export class Typed {
@@ -62,6 +69,7 @@ const TYPES: Record<string, Type> = {
 		syntax: '<percentage>',
 		initial: '0%',
 		number: (value) => `${value * 100}%`,
+		unit: '%',
 	},
 	resolution: { syntax: '<resolution>', initial: '1dppx' },
 	time: { syntax: '<time>', initial: '0s', number: zero('s') },
@@ -79,6 +87,10 @@ export function typed(name: string, value: unknown): Typed {
 function complete(type: Type, value: unknown): Typed {
 	const text = (v: unknown): unknown => {
 		if (typeof v === 'number') return typedNumber(type, v)
+		if (typeof v === 'string' && !fits(type.syntax, v.trim()))
+			throw new StylexError(`\`${v}\` is not a ${type.syntax}.`)
+		const chain = chainOf(v)
+		if (chain) return chain.text((last) => String(text(last)))
 		if (typeof v !== 'object' || v === null || Array.isArray(v)) return v
 		return Object.fromEntries(
 			Object.entries(v).map(([k, inner]) => [k, text(inner)]),
@@ -109,7 +121,12 @@ export class VarGroup {
 
 type Declarations = Map<
 	string,
-	{ order: number; atRules: string[]; css: string[] }
+	{
+		order: number
+		atRules: string[]
+		css: string[]
+		numbers: VariableNumber[]
+	}
 >
 
 /**
@@ -124,13 +141,22 @@ function declare(name: string, value: unknown, into: Declarations): void {
 		.entries()) {
 		const atRules = leaf.path.toSorted()
 		const key = [order, ...atRules].join('\0')
-		const group = into.get(key) ?? { order, atRules, css: [] }
+		const group = into.get(key) ?? { order, atRules, css: [], numbers: [] }
 		group.css.push(`${name}:${leaf.value};`)
+		group.numbers.push(...numbersOf(name, leaf.value))
 		into.set(key, group)
 	}
 }
 
+/** `firstThatWorks('var(--a)', …)`, one value; real fallbacks would each need a declaration. */
+const chainOf = (value: unknown): Chain | undefined => {
+	const [only, ...more] = value instanceof Fallbacks ? value.values : []
+	return only instanceof Chain && more.length === 0 ? only : undefined
+}
+
 function values(name: string, value: unknown, path: string[]): Leaf<string>[] {
+	const chain = chainOf(value)
+	if (chain) return values(name, chain.text(String), path)
 	if (typeof value === 'string' || typeof value === 'number') {
 		const text = String(value).trim()
 		if (text === '') throw new StylexError(`${name} is empty.`)
@@ -174,11 +200,12 @@ function valueRules(
 	declarations: Declarations,
 	base: number,
 ): Rule[] {
-	return [...declarations.values()].map(({ atRules, css, order }) => ({
+	return [...declarations.values()].map(({ atRules, css, numbers, order }) => ({
 		key: order ? `${key} ${order} ${atRules.join(' ')}` : key,
 		css: wrap(`${selector}{${css.join('')}}`, atRules),
 		priority: base + order / 1000,
 		property: key,
+		numbers,
 	}))
 }
 
@@ -255,7 +282,10 @@ export function createTheme(
 		const own = value instanceof Typed ? value.value : value
 		declare(name, type ? complete(type, own) : own, declarations)
 	}
-	const text = JSON.stringify([group.className, [...declarations.values()]])
+	const text = JSON.stringify([
+		group.className,
+		[...declarations.values()].map(({ numbers: _, ...rest }) => rest),
+	])
 	const className = `x${hash(text)}`
 	const selector = `.${className},.${className}:root`
 	for (const rule of valueRules(className, selector, declarations, 0.5))
@@ -267,7 +297,7 @@ function plainDeclarations(
 	raw: unknown,
 	what: string,
 	types: VariableTypes,
-	plain: [string, string][],
+	numbers: VariableNumber[],
 ): string {
 	return entries(raw, what)
 		.map(([authored, value]) => {
@@ -290,7 +320,7 @@ function plainDeclarations(
 							`\`${authored}\` in ${what} must be a string or a number, got ${describe(v)}.`,
 						)
 					const css = cssValue(key, v, type)
-					if (name.startsWith('--') && NUMBER.test(css)) plain.push([name, css])
+					numbers.push(...numbersOf(name, css))
 					return `${name}:${css};`
 				})
 				.join('')
@@ -303,18 +333,18 @@ export function keyframes(
 	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
-	const plain: [string, string][] = []
+	const numbers: VariableNumber[] = []
 	const frames = entries(raw, 'stylex.keyframes')
 		.map(([at, frame]) => {
 			if (!/^(?:from|to|[\d.]+%)(?:\s*,\s*(?:from|to|[\d.]+%))*$/.test(at))
 				throw new StylexError(
 					`\`${at}\` is not a keyframe (from, to or a percentage).`,
 				)
-			return `${at}{${plainDeclarations(frame, 'stylex.keyframes', types, plain)}}`
+			return `${at}{${plainDeclarations(frame, 'stylex.keyframes', types, numbers)}}`
 		})
 		.join('')
 	const name = `x${hash(`@keyframes${frames}`)}`
-	emit({ ...outside(name, `@keyframes ${name}{${frames}}`), plain })
+	emit({ ...outside(name, `@keyframes ${name}{${frames}}`), numbers })
 	return name
 }
 
@@ -323,10 +353,10 @@ export function positionTry(
 	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
-	const plain: [string, string][] = []
-	const css = plainDeclarations(raw, 'stylex.positionTry', types, plain)
+	const numbers: VariableNumber[] = []
+	const css = plainDeclarations(raw, 'stylex.positionTry', types, numbers)
 	const name = `--x${hash(`@position-try${css}`)}`
-	emit({ ...outside(name, `@position-try ${name}{${css}}`), plain })
+	emit({ ...outside(name, `@position-try ${name}{${css}}`), numbers })
 	return name
 }
 
@@ -337,7 +367,7 @@ export function viewTransitionClass(
 	types: VariableTypes,
 	emit: (rule: Rule) => void,
 ): string {
-	const plain: [string, string][] = []
+	const numbers: VariableNumber[] = []
 	const parts = entries(raw, 'stylex.viewTransitionClass').map(
 		([part, styles]) => {
 			if (!PARTS.has(part))
@@ -346,7 +376,7 @@ export function viewTransitionClass(
 				)
 			return [
 				kebab(part),
-				plainDeclarations(styles, 'stylex.viewTransitionClass', types, plain),
+				plainDeclarations(styles, 'stylex.viewTransitionClass', types, numbers),
 			] as const
 		},
 	)
@@ -358,7 +388,7 @@ export function viewTransitionClass(
 			.join(''),
 		priority: 0,
 		property: 'view-transition',
-		plain,
+		numbers,
 	})
 	return className
 }

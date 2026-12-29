@@ -30,7 +30,13 @@ export type StylexOptions = {
 	shadowRoot?: boolean
 }
 
-type Entry = { code: string; rules: Rule[]; files: ReadonlySet<string> }
+type Entry = {
+	code: string
+	rules: Rule[]
+	files: ReadonlySet<string>
+	/** When building: the state of those files, and of the module's own, it was compiled from. */
+	stamps: ReadonlyMap<string, string>
+}
 /** The StyleX modules of one environment, by module id. */
 type Entries = Map<string, Entry>
 
@@ -67,38 +73,31 @@ type VitestHook = {
 }
 
 // The client and server builds of an app may run in separate plugin instances.
-type Built = {
-	entries: Entries
-	onServer: boolean
-	/** The files it was made from, as they were. */
-	stamps: ReadonlyMap<string, string>
-}
+type Built = { entries: Entries; onServer: boolean }
 const built = new Map<string, Map<string, Built>>()
 
-/** What each environment of the app built last, without what was built from older files. */
 function projectOf(root: string): Map<string, Built> {
 	let project = built.get(root)
 	if (!project) built.set(root, (project = new Map()))
-	for (const [name, { stamps }] of project)
-		if ([...stamps].some(([file, stamp]) => stampOf(file) !== stamp))
-			project.delete(name)
 	return project
 }
 
-function stampsOf(entries: Entries): ReadonlyMap<string, string> {
-	const files = new Set(
-		[...entries].flatMap(([id, entry]) => [strip(id), ...entry.files]),
-	)
-	return new Map([...files].map((file) => [file, stampOf(file)]))
-}
+/** The files as they are, to tell later whether an environment was built from older ones. */
+const stampsOf = (files: Iterable<string>): ReadonlyMap<string, string> =>
+	new Map([...files].map((file) => [file, stampOf(file)]))
 
 function stampOf(file: string): string {
-	const stat = statSync(file, { throwIfNoEntry: false })
+	const stat = statSync(strip(file), { throwIfNoEntry: false })
 	return stat ? `${stat.mtimeMs} ${stat.size}` : ''
 }
 
 const clientsOf = (project: ReadonlyMap<string, Built>): Built[] =>
 	[...project.values()].filter((one) => !one.onServer)
+
+const isOutdated = ({ entries }: Built): boolean =>
+	[...entries.values()].some(({ stamps }) =>
+		[...stamps].some(([file, stamp]) => stampOf(file) !== stamp),
+	)
 
 /**
  * Compiles StyleX and serves the program's one stylesheet as `@stylexjs/stylex/sheet.css`, which
@@ -109,7 +108,10 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 	const compilers = new Map<string, Compiler>()
 	const environments = new Map<string, Entries>()
 	let root = ''
+	/** The environments of this configuration; another one of the same root may have had more. */
+	let names: ReadonlySet<string> = new Set()
 	let building = false
+	const builtHere = new Set<string>()
 	let server: ViteDevServer | undefined
 	let sheet: DevSheet | undefined
 
@@ -161,6 +163,7 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 
 		configResolved(config) {
 			root = config.root
+			names = new Set(Object.keys(config.environments))
 			building = config.command === 'build'
 			if (building && !cssWriter(config.plugins))
 				throw new Error(
@@ -202,6 +205,11 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 			}
 		},
 
+		// The next pass of a watching build reads its files afresh.
+		buildStart() {
+			if (building) compilers.delete(this.environment.name)
+		},
+
 		transform: {
 			filter: { id: SOURCE },
 			async handler(code, id) {
@@ -227,7 +235,12 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 						return null
 					}
 					for (const file of out.files) this.addWatchFile(file)
-					entries.set(id, { code, rules: out.rules, files: new Set(out.files) })
+					entries.set(id, {
+						code,
+						rules: out.rules,
+						files: new Set(out.files),
+						stamps: building ? stampsOf([id, ...out.files]) : new Map(),
+					})
 					return { code: out.code, map: out.map }
 				} catch (error) {
 					if (!(error instanceof StylexError)) throw error
@@ -250,7 +263,13 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 				// Which modules a page starts from may have changed: every page is read afresh.
 				entriesOf(this.environment.name).clear()
 				first(this.environment).clear()
-				this.environment.moduleGraph.invalidateAll()
+				const graph = this.environment.moduleGraph
+				graph.invalidateAll()
+				// Who imports whom is found out again as the modules are read.
+				for (const node of graph.idToModuleMap.values()) {
+					node.importers.clear()
+					imported.delete(node)
+				}
 				sheet?.changed()
 				this.environment.hot.send({ type: 'full-reload', path: '*' })
 				return undefined
@@ -284,7 +303,12 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 					// The browser shows the error when it asks for the module.
 					.catch(() => undefined)
 				if (out)
-					entries.set(id, { code, rules: out.rules, files: new Set(out.files) })
+					entries.set(id, {
+						code,
+						rules: out.rules,
+						files: new Set(out.files),
+						stamps: new Map(),
+					})
 				else if (out === null) entries.delete(id)
 			}
 			sheet?.changed()
@@ -307,22 +331,32 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 				if (!building) return
 				const own = current(entriesOf(this.environment.name), this)
 				const onServer = this.environment.config.consumer === 'server'
+				const name = this.environment.name
 				const project = projectOf(root)
-				project.set(this.environment.name, {
-					entries: own,
-					onServer,
-					stamps: stampsOf(own),
-				})
-				// A server's pages link what the client build wrote, and that one was checked.
-				const linked = onServer && clientsOf(project).length > 0
+				project.set(name, { entries: own, onServer })
+				const others = [...project].filter(
+					([other]) => other !== name && names.has(other),
+				)
+				const isLinked = onServer && others.some(([, one]) => !one.onServer)
+				// One this build made itself is not made again, unless it is watching.
+				const isFinal = (other: string) =>
+					builtHere.has(other) && !this.meta.watchMode
+				builtHere.add(name)
+				const fresh = others.filter(
+					([other, one]) => isFinal(other) || !isOutdated(one),
+				)
+				const mine = [name, { entries: own, onServer }] as const
+				const apart = uncovered(new Map([...others, mine]))
 				const problem =
-					(linked ? undefined : unlinked(bundle, own)) ??
-					incomplete(
-						bundle,
-						sheetEntries(this.environment.name, this),
-						onServer,
-					) ??
-					uncovered(project)
+					// A server's pages link what the client build wrote, and that one was checked.
+					(isLinked ? undefined : unlinked(bundle, own)) ??
+					incomplete(bundle, sheetEntries(name, this), onServer) ??
+					uncovered(new Map([...fresh, mine]))
+				// Built from files that changed since: right only if that one is built again.
+				if (!problem && apart)
+					this.warn(
+						`${apart} The other environment was built from older files: build it again.`,
+					)
 				if (problem) this.error(problem)
 			},
 		},
@@ -333,7 +367,9 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 	function sheetEntries(name: string, context: Rollup.PluginContext): Entry[] {
 		const own = [...current(entriesOf(name), context).values()]
 		if (context.environment.config.consumer === 'client') return own
-		const [client] = clientsOf(projectOf(root))
+		const [client] = clientsOf(
+			new Map([...projectOf(root)].filter(([other]) => names.has(other))),
+		)
 		return client ? [...client.entries.values()] : own
 	}
 }

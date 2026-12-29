@@ -291,3 +291,40 @@ test('a page whose entry changes keeps nothing of the old one', async () => {
 		await server.close()
 	}
 }, 30_000)
+
+// Nothing in the module graph says which of a cycle's modules the page starts from.
+test('a page whose entry is in a cycle keeps its sheet when its HTML changes', async () => {
+	await using app = await project({
+		...APP,
+		'tone.stylex.ts': `import './main.ts'\n${APP['tone.stylex.ts']}`,
+	})
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	const red = () =>
+		page.waitForFunction(
+			() => {
+				const card = document.querySelector('#card')
+				return card && getComputedStyle(card).color === 'rgb(255, 0, 0)'
+			},
+			undefined,
+			{ timeout: 5000 },
+		)
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await red()
+		const html = await Bun.file(`${app.root}/index.html`).text()
+		await app.write({ 'index.html': `${html}<!-- edited -->` })
+		await Bun.sleep(500)
+		await red()
+		await page.reload()
+		await Bun.sleep(300)
+		await red()
+	} finally {
+		await page.close()
+		await server.close()
+	}
+}, 30_000)

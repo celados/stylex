@@ -1,4 +1,5 @@
 import type { Type } from './globals.ts'
+import type { VariableNumber } from './rule.ts'
 
 import { StylexError } from './error.ts'
 import { kebab, property } from './properties.ts'
@@ -242,3 +243,54 @@ export function firstThatWorks(
 		)
 	return [new Chain(names, last), ...values.slice(0, first).reverse()]
 }
+
+const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(%|[a-z]*)$/i
+
+/** The numbers among what a declaration may give a variable, fallbacks included. */
+export function numbersOf(name: string, css: string): VariableNumber[] {
+	if (!name.startsWith('--')) return []
+	return css.split(`;${name}:`).flatMap((declared) => {
+		let value = declared.trim()
+		for (
+			let inner: string | undefined = value;
+			inner !== undefined;
+			inner = /^var\(\s*--[\w-]+\s*,(.*)\)$/is.exec(value)?.[1]?.trim()
+		)
+			value = inner
+		return NUMBER.test(value) ? [[name, value] as const] : []
+	})
+}
+
+/** Whether a registered variable takes the value; only a number is judged. */
+export function fits(syntax: string, value: string): boolean {
+	const unit = NUMBER.exec(value)?.[1]?.toLowerCase()
+	if (unit === undefined) return true
+	switch (syntax) {
+		case '<number>':
+			return unit === ''
+		case '<integer>':
+			return /^[+-]?\d+$/.test(value)
+		case '<percentage>':
+			return unit === '%'
+		case '<length-percentage>':
+			return unit === '%' || isLength(unit, value)
+		case '<length>':
+			return isLength(unit, value)
+		case '<angle>':
+			return ANGLE.test(unit)
+		case '<time>':
+			return TIME.test(unit)
+		case '<resolution>':
+			return RESOLUTION.test(unit)
+		default:
+			return false
+	}
+}
+
+const ANGLE = /^(?:deg|grad|rad|turn)$/
+const TIME = /^m?s$/
+const RESOLUTION = /^(?:dpi|dpcm|dppx|x)$/
+const isLength = (unit: string, value: string): boolean =>
+	unit === ''
+		? Number(value) === 0
+		: ![ANGLE, TIME, RESOLUTION, /%/].some((other) => other.test(unit))

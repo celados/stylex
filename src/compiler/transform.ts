@@ -9,19 +9,21 @@ import { locate, MissingStyle, StylexError } from './error.ts'
 import {
 	type DynamicStyle,
 	type Evaluated,
+	type Constant,
 	Evaluator,
 	isDeclared,
 	isPlain,
 	Marker,
 	mentions,
 	type Program,
+	refuseForeign,
 	Styles,
 	Theme,
 	Unresolved,
 } from './evaluate.ts'
 import { Typed, VarGroup } from './globals.ts'
 import { apiName, eachChild, type Module, rootName, unwrap } from './module.ts'
-import { references } from './references.ts'
+import { valuesRead } from './references.ts'
 import { isFunction, mayHoist, scopeNames } from './scope.ts'
 import { Fallbacks, type Style } from './style.ts'
 
@@ -50,7 +52,8 @@ type Site = {
 const RUNTIME = new Set(['props'])
 // Read inside another call; on its own it is only an argument that call has not seen.
 const ARGUMENT = /^(?:when\.|types\.|firstThatWorks$)/
-const HELPER = '__stylexDynamic'
+const DYNAMIC = '__stylexDynamic'
+const FREEZE = '__stylexFreeze'
 
 export function transformModule(
 	program: Program,
@@ -61,13 +64,19 @@ export function transformModule(
 	const code = new MagicString(module.code)
 	const rules = new Map<string, Rule>()
 	const files = new Set<string>()
+	const frozen = new Map<string, Constant>()
 	const take = (found: Evaluated): unknown => {
+		refuseForeign(module, found)
+		for (const [id, constant] of found.frozen) frozen.set(id, constant)
 		for (const [key, rule] of found.rules) rules.set(key, rule)
 		for (const file of found.files) files.add(file)
 		return found.value
 	}
-	const helper = freeName(module.code, HELPER)
-	let helps = false
+	const helpers = new Set<string>()
+	const helper = (name: string): string => {
+		helpers.add(name)
+		return freeName(module.code, name)
+	}
 	const compiled: Site[] = []
 	for (const site of sites(module)) {
 		const { api, call, name } = site
@@ -94,17 +103,25 @@ export function transformModule(
 							evaluator.expression(call, { module, locals: undefined }),
 						),
 			)
-			if (value instanceof Styles)
-				helps ||= [...value.entries.values()].some((entry) => 'fn' in entry)
 			code.overwrite(call.start, call.end, literal(module, value, helper))
 			compiled.push(site)
 		})
 	}
 	keepImports(module, compiled, code)
+	for (const { name } of frozen.values()) {
+		const binding = module.bindings.get(name)
+		if (binding?.kind !== 'value') continue
+		const { end, start } = binding.init
+		code.appendLeft(start, `/* @__PURE__ */ ${helper(FREEZE)}(`)
+		code.appendRight(end, ')')
+	}
 	// On the first line, so nothing below it moves.
-	if (helps) {
-		const name = helper === HELPER ? HELPER : `${HELPER} as ${helper}`
-		code.prepend(`import { ${name} } from "@stylexjs/stylex";`)
+	if (helpers.size > 0) {
+		const names = [...helpers].map((name) => {
+			const own = helper(name)
+			return own === name ? name : `${name} as ${own}`
+		})
+		code.prepend(`import { ${names.join(', ')} } from "@stylexjs/stylex";`)
 	}
 	files.delete(module.file)
 	return {
@@ -132,21 +149,16 @@ function keepImports(
 	code: MagicString,
 ): void {
 	if (compiled.length === 0) return
-	const refs = references(module)
-	const isUsed = (name: string) =>
-		refs
-			.of(name)
-			.some((node) =>
-				compiled.some(
-					({ call }) => call.start <= node.start && node.end <= call.end,
-				),
-			)
+	const used = valuesRead(
+		module,
+		compiled.map(({ call }) => call),
+	)
 	for (const statement of module.program.body)
 		if (
 			statement.type === 'ImportDeclaration' &&
 			statement.specifiers.some(({ local }) => {
 				const binding = module.bindings.get(local.name)
-				return binding?.kind === 'import' && isUsed(local.name)
+				return binding?.kind === 'import' && used.has(local.name)
 			})
 		)
 			code.appendLeft(
@@ -213,7 +225,7 @@ function findSites(module: Module): Site[] {
 	type Around = Pick<Site, 'hidden' | 'spread' | 'element'>
 	const visit = (node: Node, around: Around): void => {
 		if (!relevant(node) || node.type === 'ImportDeclaration') return
-		let inner: Around = around
+		let inner = (_: Node): Around => around
 		if (node.type === 'CallExpression') {
 			const api = apiName(module, node.callee)
 			const root = rootName(node.callee)
@@ -222,30 +234,35 @@ function findSites(module: Module): Site[] {
 				out.push({ call: node, api, name, ...around })
 				if (!RUNTIME.has(api)) return
 			}
-			inner = { ...around, spread: undefined }
+			inner = () => ({ ...around, spread: undefined })
 		} else if (node.type === 'JSXOpeningElement')
-			inner = { ...around, element: node }
+			inner = () => ({ ...around, element: node })
 		else if (node.type === 'JSXSpreadAttribute')
-			inner = {
+			inner = () => ({
 				...around,
 				spread:
 					unwrap(node.argument).type === 'CallExpression' ? node : undefined,
-			}
+			})
 		else {
-			const own = scopeNames(node, hoists)
 			const inside = isFunction(node) || NESTED.test(node.type)
-			if (own.length > 0 || inside)
-				inner = {
-					hidden: new Set([
-						...around.hidden,
-						...own,
-						...(inside ? [INSIDE] : []),
-					]),
-					spread: undefined,
-					element: undefined,
-				}
+			inner = (child) => {
+				const own = scopeNames(node, child, hoists)
+				return own.length > 0 || inside
+					? {
+							hidden: new Set([
+								...around.hidden,
+								...own,
+								...(inside ? [INSIDE] : []),
+							]),
+							spread: undefined,
+							element: undefined,
+						}
+					: around
+			}
 		}
-		eachChild(node, (child) => visit(child, inner))
+		eachChild(node, (child) => {
+			if (relevant(child)) visit(child, inner(child))
+		})
 	}
 	for (const statement of module.program.body)
 		visit(statement, {
@@ -287,8 +304,8 @@ function fold(
 		if (!isFixed(module, node)) return undefined
 	}
 	let dynamic = false
-	const found = attempt(() =>
-		evaluator.collect(module, () => {
+	const found = attempt(() => {
+		const folded = evaluator.collect(module, () => {
 			const values: Record<string, string | null | true>[] = []
 			for (const node of present) {
 				const value = evaluator.expression(node, { module, locals: undefined })
@@ -309,8 +326,10 @@ function fold(
 				} else dynamic = true
 			}
 			return merge(values).class ?? ''
-		}),
-	)
+		})
+		refuseForeign(module, folded)
+		return folded
+	})
 	return dynamic ? undefined : found
 }
 
@@ -388,7 +407,9 @@ function className(atom: unknown): string {
 		: ''
 }
 
-function literal(module: Module, value: unknown, helper: string): string {
+type Helper = (name: string) => string
+
+function literal(module: Module, value: unknown, helper: Helper): string {
 	if (value instanceof Marker)
 		return object([[value.className, JSON.stringify(value.className)], FLAG])
 	if (value instanceof Theme)
@@ -413,7 +434,9 @@ function literal(module: Module, value: unknown, helper: string): string {
 			]),
 		)
 	if (value instanceof Fallbacks || value instanceof Typed) return 'void 0'
-	return data(value)
+	return isDeclared(value)
+		? `/* @__PURE__ */ ${helper(FREEZE)}(${data(value)})`
+		: data(value)
 }
 
 /** A constant as source text. `JSON.stringify` would drop or change what it does not know. */
@@ -427,15 +450,11 @@ function data(value: unknown): string {
 		return Object.is(value, -0) ? '-0' : `${value}`
 	}
 	if (value === null || typeof value === 'boolean') return `${value}`
-	const frozen = (text: string) =>
-		isDeclared(value) ? `/* @__PURE__ */ Object.freeze(${text})` : text
-	if (Array.isArray(value)) return frozen(`[${value.map(data).join(', ')}]`)
+	if (Array.isArray(value)) return `[${value.map(data).join(', ')}]`
 	if (isPlain(value))
-		return frozen(
-			`({ ${Object.entries(value)
-				.map(([key, inner]) => `${JSON.stringify(key)}: ${data(inner)}`)
-				.join(', ')} })`,
-		)
+		return `({ ${Object.entries(value)
+			.map(([key, inner]) => `${JSON.stringify(key)}: ${data(inner)}`)
+			.join(', ')} })`
 	throw new StylexError('This constant holds what has no run-time value.')
 }
 
@@ -465,7 +484,7 @@ function styleObject(style: Style): string {
 function dynamicFunction(
 	module: Module,
 	entry: DynamicStyle,
-	helper: string,
+	helper: Helper,
 ): string {
 	const { expressions, fn, style } = entry
 	if (fn.type !== 'ArrowFunctionExpression')
@@ -487,5 +506,5 @@ function dynamicFunction(
 	const values = expressions.map(
 		(node) => `(${module.code.slice(node.start, node.end)})`,
 	)
-	return `${params}${helper}(${styleObject(style)}, [${slots.join(', ')}], [${values.join(', ')}])`
+	return `${params}${helper(DYNAMIC)}(${styleObject(style)}, [${slots.join(', ')}], [${values.join(', ')}])`
 }

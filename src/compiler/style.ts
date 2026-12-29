@@ -15,7 +15,13 @@ import {
 import { StylexError } from './error.ts'
 import { hash } from './hash.ts'
 import { mergeKey, property, styleKey } from './properties.ts'
-import { type Chain, cssValue, NAMES_PROPERTIES, QUOTED } from './value.ts'
+import {
+	type Chain,
+	cssValue,
+	NAMES_PROPERTIES,
+	numbersOf,
+	QUOTED,
+} from './value.ts'
 
 /** Declarations in ascending preference, from `stylex.firstThatWorks`. */
 export class Fallbacks {
@@ -56,11 +62,10 @@ type Placed = {
 	weight: number
 	conditions: Condition[]
 	order: number
-	/** What its text means depends on whether the variable is registered. */
-	isPlain: boolean
+	/** Written by a dynamic style that does not know the variable's type. */
+	isUntyped: boolean
 }
 
-export const NUMBER = /^[+-]?[\d.]+(?:e[+-]?\d+)?$/i
 /** The unit slot of a value that names properties; the runtime writes them as CSS does. */
 const PROPERTY_NAMES = '-'
 /** The unit slot of what takes no number. */
@@ -186,8 +191,8 @@ function atoms(
 		else css = cssValue(key, value, type)
 		const conditions = path.map(condition)
 		const weight = outer + own
-		const isPlain = key.startsWith('--') && (dynamic ? !type : NUMBER.test(css))
-		const place: Placed = { css, weight, conditions, order: 0, isPlain }
+		const isUntyped = dynamic !== undefined && !type && key.startsWith('--')
+		const place: Placed = { css, weight, conditions, order: 0, isUntyped }
 		for (const earlier of placed)
 			if (ties(earlier, place))
 				place.order = Math.max(place.order, earlier.order + 1)
@@ -219,7 +224,7 @@ const byText = (a: Condition, b: Condition): number =>
 const compiled = new Map<string, Rule>()
 
 function atom(key: string, place: Placed, emit: (rule: Rule) => void): string {
-	const { conditions, css, isPlain, order, weight } = place
+	const { conditions, css, isUntyped, order, weight } = place
 	const { name, rank } = property(key)
 	const classes = conditions
 		.filter((c) => c.kind === 'pseudo-class')
@@ -250,7 +255,7 @@ function atom(key: string, place: Placed, emit: (rule: Rule) => void): string {
 			),
 			priority: rank * RANK + weight + order / 10_000,
 			property: name,
-			...(isPlain && { plain: [[name, css]] }),
+			numbers: isUntyped ? [[name, undefined]] : numbersOf(name, css),
 		}
 		compiled.set(id, rule)
 	}

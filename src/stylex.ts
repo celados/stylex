@@ -140,6 +140,18 @@ type Slot = readonly [
 ]
 
 /**
+ * What the compiler puts around a constant that styles read: a write that would make the running
+ * program differ from its styles throws where it happens.
+ */
+export function __stylexFreeze<T>(value: T): T {
+	if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+		Object.freeze(value)
+		for (const inner of Object.values(value)) __stylexFreeze(inner)
+	}
+	return value
+}
+
+/**
  * What a compiled dynamic style calls. `values` holds each authored expression, already evaluated
  * once; an absent one declares nothing, like a `null` written in a style.
  */
@@ -157,9 +169,14 @@ export function __stylexDynamic(
 		styles[key] =
 			typeof known === 'string' ? `${known} ${className}` : className
 		if (typeof value === 'number') {
-			if (unit === '!' || !Number.isFinite(value))
+			if (
+				unit === '!' ||
+				!Number.isFinite(value) ||
+				(unit === '#' && !Number.isInteger(value))
+			)
 				throw new Error(`stylex: \`${key}: ${value}\` is not CSS.`)
-			variables[variable] = `${value}${unit}`
+			variables[variable] =
+				unit === '%' ? `${value * 100}%` : `${value}${unit === '#' ? '' : unit}`
 			continue
 		}
 		const text = String(value)

@@ -1,11 +1,14 @@
-// The evaluator against JavaScript itself: whatever it gives for an expression, the engine gives
-// too. It may refuse anything; it may not be wrong. The programs reuse few names on purpose, so
-// parameters, locals and globals hide each other, and a constant is often changed or aliased.
+// The evaluator against JavaScript itself. Each program holds one expression twice: in a definition
+// (`out`), fixed when compiling, and as code (`live`). Whatever the program does to its constants in
+// between, the two agree in what was compiled, and with the engine's own run unless a write threw.
+// It may refuse anything; it may not be wrong. The programs reuse few names on purpose, so
+// parameters, locals and globals hide each other.
 import { expect, test } from 'bun:test'
 
 import { StylexError } from '../../src/compiler.ts'
+import { __stylexFreeze } from '../../src/stylex.ts'
 import { random } from './generate.ts'
-import { compile, run } from './program.ts'
+import { compile } from './program.ts'
 
 const NAMES = ['a', 'b', 'c', 'x', 'y', 'stylex', 'undefined', 'Array']
 const KINDS = ['value', 'text', 'number', 'list', 'record', 'tree'] as const
@@ -245,49 +248,84 @@ function writer(next: Next) {
 		}
 		const isObject = (kind: Kind) => /^(?:record|list|tree)$/.test(kind)
 		if ([...names.values()].some(isObject) && next() < 0.4)
-			lines.push(`try { ${change(names)} } catch {}`)
+			lines.push(
+				`try { ${change(names)} } catch { stylex.defineConsts.threw = true }`,
+			)
+		const read = expression(names, 4, pick(KINDS))
 		lines.push(
-			`export const out = stylex.defineConsts({ out: ${expression(names, 4, pick(KINDS))} })`,
+			`export const out = stylex.defineConsts({ out: ${read} })`,
+			`export const live = ${read}`,
 		)
 		return lines.join('\n')
 	}
 }
 
 const body = (code: string): string =>
-	`'use strict';${code.replace('export const out', 'const $out')}\nreturn $out`
+	`'use strict';${code
+		.replace("import * as stylex from '@stylexjs/stylex'", '')
+		.replace('export const out', 'const $out')
+		.replace(
+			'export const live',
+			'const $live',
+		)}\nreturn { out: $out.out, live: $live, threw: stylex.defineConsts.threw === true }`
 
 /**
  * What the other engine says. Bun's gets a closure in a default parameter wrong when the function
  * declares the name it reads, so a difference counts only when Node sees it too.
  */
-function agree(code: string, compiled: string): boolean {
-	const programs = [code, compiled.replace(/^import .*$/gm, '')].map(body)
-	const { exitCode } = Bun.spawnSync([
-		'node',
-		'-e',
-		`const [want, got] = ${JSON.stringify(programs)}.map((text) => new Function('stylex', text)({ defineConsts: (value) => value }).out)
-		require('node:assert').deepStrictEqual(got, want)`,
-	])
-	return exitCode === 0
+function inNode(pairs: readonly Pair[]): string[] {
+	const { stdout } = Bun.spawnSync(
+		[
+			'node',
+			'-e',
+			`const { isDeepStrictEqual } = require('node:util')
+			const __stylexFreeze = ${__stylexFreeze.toString()}
+			const judge = ${judge.toString()}
+			const run = (text) => { try { return new Function('stylex', text)({ defineConsts: (value) => value, __stylexFreeze }) } catch {} }
+			const pairs = JSON.parse(require('node:fs').readFileSync(0, 'utf8'))
+			console.log(JSON.stringify(pairs.map(([want, got]) => judge(run(want), run(got), isDeepStrictEqual))))`,
+		],
+		{
+			stdin: Buffer.from(
+				JSON.stringify(
+					pairs.map((pair) => [body(pair.code), body(pair.compiled)]),
+				),
+			),
+		},
+	)
+	const verdicts: unknown = JSON.parse(stdout.toString())
+	return Array.isArray(verdicts) ? verdicts.map(String) : []
 }
 
-function attempt<T>(run: () => T): { out: T } | undefined {
+type Pair = { code: string; compiled: string }
+type Outcome = { out: unknown; live: unknown; threw: boolean }
+
+function judge(
+	want: Outcome | undefined,
+	got: Outcome | undefined,
+	same: (a: unknown, b: unknown) => boolean,
+): string {
+	// The module does not run at all, and says so itself.
+	if (!want) return 'broken'
+	if (!got) return 'the compiled module does not run'
+	if (!same(got.out, got.live)) return 'a style has what the program does not'
+	if (same(got.out, want.live)) return 'same'
+	return got.threw ? 'stopped' : 'the result is another one'
+}
+
+function attempt(code: string): Outcome | undefined {
 	try {
-		return { out: run() }
+		// oxlint-disable-next-line typescript/no-implied-eval, typescript/no-unsafe-type-assertion -- the generated program is the test's own
+		const program = new Function('stylex', body(code)) as (
+			stylex: object,
+		) => Outcome
+		return program({
+			defineConsts: (value: unknown) => value,
+			__stylexFreeze,
+		})
 	} catch {
 		return undefined
 	}
-}
-
-/** What the engine makes of the program, or `undefined` when it throws. */
-function native(code: string): { out: unknown } | undefined {
-	return attempt(() => {
-		// oxlint-disable-next-line typescript/no-implied-eval -- the generated program is the test's own
-		const program: unknown = new Function('stylex', body(code))({
-			defineConsts: (value: unknown) => value,
-		})
-		return Object(program).out
-	})
 }
 
 const shown = (value: unknown): string =>
@@ -296,34 +334,43 @@ const shown = (value: unknown): string =>
 test('gives what JavaScript gives, or refuses', async () => {
 	const seed = Number(process.env['SEED'] ?? 1)
 	const count = Number(process.env['COUNT'] ?? 20_000)
-	const next = random(seed)
-	const write = writer(next)
-	const wrong: string[] = []
+	const write = writer(random(seed))
+	const doubtful: Pair[] = []
 	let same = 0
-	for (let i = 0; i < count && wrong.length < 5; i++) {
+	let stopped = 0
+	for (let i = 0; i < count; i++) {
 		const code = write()
 		let compiled: string
 		try {
 			compiled = (
 				await compile(`import * as stylex from '@stylexjs/stylex'\n${code}`)
-			).code
+			).code.replace(
+				/^import \{ (\w+)(?: as (\w+))? \} from "@stylexjs\/stylex";/,
+				(_, name: string, local = name) =>
+					`const { ${name}: ${local} } = stylex;`,
+			)
 		} catch (error) {
 			if (!(error instanceof StylexError)) throw error
 			continue
 		}
-		const want = native(code)
-		// The module does not run at all, and says so itself.
-		if (!want) continue
-		// All of it: a value compiled in must not be caught by a name of the module.
-		const got = attempt(() => Object(run(compiled)['out']).out)
-		if ((got && shown(want.out) === shown(got.out)) || agree(code, compiled))
-			same++
-		else
-			wrong.push(
-				`${code}\n  JavaScript: ${shown(want.out)}\n  compiled: ${shown(got?.out)}`,
-			)
+		const verdict = judge(
+			attempt(code),
+			attempt(compiled),
+			(a, b) => shown(a) === shown(b),
+		)
+		if (verdict === 'same') same++
+		else if (verdict === 'stopped') stopped++
+		else if (verdict !== 'broken') doubtful.push({ code, compiled })
 	}
-	expect(wrong.join('\n\n')).toBe('')
-	// Refusing everything would pass too.
+	const verdicts = inNode(doubtful)
+	expect(verdicts).toHaveLength(doubtful.length)
+	const wrong = doubtful.flatMap(({ code }, i) =>
+		/^(?:broken|same|stopped)$/.test(verdicts[i] ?? '')
+			? []
+			: [`${verdicts[i]}\n${code}`],
+	)
+	expect(wrong.slice(0, 5).join('\n\n')).toBe('')
+	// Refusing everything would pass too, and so would never changing anything.
 	expect(same / count).toBeGreaterThan(0.4)
+	expect(stopped / count).toBeGreaterThan(0.008)
 }, 60_000)

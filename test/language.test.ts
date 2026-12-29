@@ -82,17 +82,12 @@ describe('refuses', () => {
 		[
 			'an object that is mutated',
 			`const c = { a: 'red' }\nc.a = 'blue'\n${style('color: c.a')}`,
-			'c',
-		],
-		[
-			'an object changed through another name',
-			`const c = { a: 'red' }, d = c\nd.a = 'blue'\n${style('...c, color: c.a')}`,
-			'may be changed',
+			'This changes `c`',
 		],
 		[
 			'a function that is replaced',
 			`function f() { return 'red' }\nf = () => 'blue'\n${style('color: f()')}`,
-			'may be changed',
+			'is changed',
 		],
 		[
 			'a constant read before it is declared, inside a function',
@@ -217,6 +212,7 @@ describe('refuses', () => {
 			':hover(a)',
 			':nth-child',
 			':is(a,)',
+			':hover()',
 		].map((at): [string, string, string] => [
 			`\`${at}\``,
 			style(`color: { default: 'red', '${at}': 'blue' }`),
@@ -232,6 +228,11 @@ describe('refuses', () => {
 			`const v = stylex.defineVars({ a: stylex.types.length(5) })\nexport const t = stylex.createTheme(v, { a: stylex.types.number(20) })`,
 			'<length>',
 		],
+		...[`'20'`, `'50%'`, `'3deg'`].map((value): [string, string, string] => [
+			`a theme of another type: ${value}`,
+			`const v = stylex.defineVars({ a: stylex.types.length(5) })\nexport const t = stylex.createTheme(v, { a: ${value} })`,
+			'<length>',
+		]),
 		[
 			'a fraction for a whole number',
 			`const v = stylex.defineVars({ n: stylex.types.integer(7) })\n${style('[v.n]: 1.5')}`,
@@ -262,27 +263,51 @@ test('an error points at the authored code', async () => {
 	})
 })
 
-// Proved, not searched for: evaluate.test.ts tries every way round it.
-describe('a constant', () => {
-	const read = (code: string) =>
-		refuse(`const p = { color: 'red' }\n${code}\n${style('color: p.color')}`)
-	test('that may be changed is refused, wherever it goes', async () => {
-		for (const code of [
-			`const theme = { paint(x) { x.color = 'blue' } }\ntheme.paint(p)`,
-			`const paint = (x) => { x.color = 'blue' }\nconst apply = paint\napply(p)`,
-			`const items = []\nitems.push(p)\nitems[0].color = 'blue'`,
-			`import { paint } from './paint.ts'\npaint(p)`,
+// No analysis finds every way to change an object, and one that is missed is a silently wrong
+// style. So the object is frozen where it is declared, and the engine finds them.
+describe('a constant a style reads', () => {
+	const paint = async (code: string) => {
+		const out = await compile(
+			`${S}const p = { color: 'red', more: { size: 3 } }\n${style('color: p.color, width: p.more.size')}\nexport const read = () => p.color\nexport const change = () => { ${code} }`,
+		)
+		const { change, read } = run(out.code)
+		if (typeof change !== 'function' || typeof read !== 'function')
+			throw new Error('nothing to call')
+		expect(change).toThrow()
+		expect(read()).toBe('red')
+	}
+	for (const code of [
+		`p.color = 'blue'`,
+		`;[p.color] = ['blue']`,
+		`({ color: p.color } = { color: 'blue' })`,
+		`p.more.size = 4`,
+		`const box = { p, get token() { return this.p } }; box.token.color = 'blue'`,
+		`const tag = (_, x) => { x.color = 'blue' }; tag\`x\${p}\``,
+		`JSON.stringify(p, (k, v) => { if (!k) v.color = 'blue'; return v })`,
+		`for (const one of new Set([p])) one.color = 'blue'`,
+		`Object.defineProperty(p, 'color', { get: () => 'blue' })`,
+		`delete p.color`,
+	])
+		test(`cannot be changed by \`${code}\``, () => paint(code))
+
+	test('may be copied, and handed to anyone', async () => {
+		const { code } = await compile(
+			`${S}const p = { color: 'red' }\n${style('color: p.color')}
+			const copy = { ...p }
+			copy.color = 'blue'
+			export const result = [p, copy, Object.values(p).sort()]`,
+		)
+		expect(run(code)['result']).toEqual([
+			{ color: 'red' },
+			{ color: 'blue' },
+			['red'],
 		])
-			expect(await read(code)).toContain('stylex.defineConsts()')
 	})
-	test('that is only read is followed', async () => {
-		for (const code of [
-			`const values = Object.values(p)\nvalues.sort()`,
-			`const { unused, ...copy } = p\ncopy.color = 'blue'`,
-			`const other = {}\nconst both = { p, other }\nboth.other.color = 'blue'`,
-			`export const show = (x) => { x.color = 'blue'; return x === p }`,
-		])
-			expect(await read(code)).toBe('compiled')
+	test('leaves the ones no style reads alone', async () => {
+		const { code } = await compile(
+			`${S}const p = { color: 'red' }\nconst state = { open: false }\n${style('color: p.color')}\nstate.open = true\nexport const result = state.open`,
+		)
+		expect(run(code)['result']).toBe(true)
 	})
 	test('that is declared one is a frozen copy', async () => {
 		const { code } =
@@ -292,13 +317,6 @@ describe('a constant', () => {
 		const [same, x, change] = Object.values(Object(run(code)['result']))
 		expect([same, x]).toEqual([false, [1]])
 		expect(change).toThrow()
-	})
-	test('that goes where nobody can follow can be declared one', async () => {
-		expect(
-			await refuse(
-				`import { paint } from './paint.ts'\nconst p = stylex.defineConsts({ color: 'red' })\npaint(p)\n${style('color: p.color')}`,
-			),
-		).toBe('compiled')
 	})
 })
 
@@ -378,11 +396,14 @@ describe('a dynamic style', () => {
 
 	test('gives a number the unit of the variable it sets', async () => {
 		const { code } =
-			await compile(`${S}const v = stylex.defineVars({ w: stylex.types.length(5), n: 1 })
-			const s = stylex.create({ a: (x) => ({ [v.w]: x, [v.n]: x }) })
+			await compile(`${S}const v = stylex.defineVars({ w: stylex.types.length(5), n: 1, i: stylex.types.integer(7), p: stylex.types.percentage(0.1) })
+			const s = stylex.create({ a: (x) => ({ [v.w]: x, [v.n]: x, [v.i]: x, [v.p]: x }) })
 			export const result = Object.values(stylex.props(s.a(20)).style)
+			export const half = () => stylex.props(s.a(0.5))
 		`)
-		expect(run(code)['result']).toEqual(['20px', '20'])
+		const { half, result } = run(code)
+		expect(result).toEqual(['20px', '20', '20', '2000%'])
+		expect(half).toThrow('not CSS')
 	})
 
 	test('takes back a property for null and undefined, as a static null does', async () => {
@@ -414,11 +435,11 @@ test('keeps the import whose constant it compiled in, in its place', async () =>
 	const directory = import.meta.dirname
 	const out = await compiler.transform(
 		`${directory}/main.ts`,
-		`import './first.ts'\nimport { KEYS, NAMES } from './constants.ts'\nimport './last.ts'\n${S}export const s = stylex.create({ x: { color: KEYS.ink } })`,
+		`import './first.ts'\nimport { KEYS, NAMES } from './constants.js'\nimport './last.ts'\n${S}export const s = stylex.create({ x: { color: KEYS.ink } })`,
 		(specifier) => Promise.resolve(`${directory}/fixtures/${specifier}`),
 	)
 	expect(out?.code).toMatch(
-		/first\.ts'\nimport \{ KEYS, NAMES \} from '\.\/constants\.ts';import "\.\/constants\.ts";\nimport '\.\/last/,
+		/first\.ts'\nimport \{ KEYS, NAMES \} from '\.\/constants\.js';import "\.\/constants\.js";\nimport '\.\/last/,
 	)
 	expect(out?.rules[0]?.css).toContain('color:teal')
 })
@@ -441,7 +462,7 @@ describe('an import', () => {
 			)
 	}
 	test('of text is not the module of that name', async () => {
-		expect(await from({}, `import tone from './constants.ts?raw'`)).toContain(
+		expect(await from({}, `import tone from './constants.js?raw'`)).toContain(
 			'not a module',
 		)
 		expect(
@@ -456,13 +477,10 @@ describe('an import', () => {
 			'color:red',
 		)
 	})
-	test('that the importer changes is refused', async () => {
+	test('of an object another module can change is refused', async () => {
 		expect(
-			await from(
-				{},
-				`import { KEYS } from './constants.ts'\nKEYS.ink = 'blue'\nconst tone = KEYS.ink`,
-			),
-		).toContain('may be changed')
+			await from({}, `import { KEYS } from './keys.ts'\nconst tone = KEYS.ink`),
+		).toContain('stylex.defineConsts()')
 	})
 })
 
@@ -515,6 +533,44 @@ test('the last fallback of a variable is written as its property takes it', asyn
 	expect(text).toContain('width:var(--w, 8px);width:min-content')
 })
 
+test('a registered variable named by itself takes only what its type can be', async () => {
+	const sheet = async (code: string) => {
+		const { rules } = await compile(
+			`${S}export const v = stylex.defineVars({ '--size': stylex.types.length(5) })\n${code}`,
+		)
+		return renderSheet(rules)
+	}
+	for (const value of [
+		`20`,
+		`'50%'`,
+		`'var(--unset, 20)'`,
+		`stylex.firstThatWorks('var(--unset)', 20)`,
+		`stylex.firstThatWorks(20, '15px')`,
+	])
+		await expect(sheet(style(`'--size': ${value}`))).rejects.toThrow(
+			'its group',
+		)
+	await expect(
+		sheet(`export const w = stylex.defineVars({ '--size': 20 })`),
+	).rejects.toThrow('its group')
+	expect(await sheet(style(`'--size': '20px'`))).toContain('--size:20px')
+	expect(
+		await sheet(
+			style(`[v['--size']]: stylex.firstThatWorks('var(--unset)', 20)`),
+		),
+	).toContain('--size:var(--unset, 20px)')
+})
+
+test('a variable may fall back to another one', async () => {
+	expect(
+		await css(`export const v = stylex.defineVars({
+			a: stylex.firstThatWorks('var(--b)', 'red'),
+			w: stylex.types.length(5),
+		})
+		export const t = stylex.createTheme(v, { w: stylex.firstThatWorks('var(--c)', 20) })`),
+	).toMatch(/var\(--b, red\)[^]*var\(--c, 20px\)/)
+})
+
 describe('a condition', () => {
 	const winner = async (first: string, second: string) => {
 		const { rules } = await compile(
@@ -539,6 +595,14 @@ describe('a condition', () => {
 			[`'[data-state="open"]'`, `'[data-state=open]'`],
 		] as const)
 			expect(await winner(a, b)).toBe('second')
+	})
+	test('reads an escaped name as one name', async () => {
+		expect(await winner(`':first-child'`, `':is(.\\\\32 xl:hover)'`)).toBe(
+			'second',
+		)
+		expect(await winner(`':is(.\\\\32 xl:hover)'`, `':first-child'`)).toBe(
+			'first',
+		)
 	})
 	test('may name a class after a state inside `:is()`', async () => {
 		expect(

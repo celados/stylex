@@ -10,8 +10,30 @@ export const isFunction = (node: Node): boolean =>
 /** Whether a module may hold a `var`: finding what one hoists takes a walk of every function. */
 export const mayHoist = (code: string): boolean => /\bvar\b(?!\()/.test(code)
 
-/** Names a node declares for what it contains. */
-export function scopeNames(node: Node, hoists: boolean): string[] {
+/** Names a node declares for one of its children. */
+export function scopeNames(
+	node: Node,
+	child: Node,
+	hoists: boolean,
+): readonly string[] {
+	const isBody = isFunction(node) && 'body' in node && child === node.body
+	// A default parameter does not see what the body declares, nor a `switch`'s value its cases.
+	if (node.type === 'SwitchStatement' && child === node.discriminant) return []
+	const known = isBody ? bodies : around
+	let names = known.get(node)
+	if (!names) {
+		names = isBody
+			? [...scopeOf(node, hoists), ...hoisted(child, hoists)]
+			: scopeOf(node, hoists)
+		known.set(node, names)
+	}
+	return names
+}
+
+const around = new WeakMap<Node, readonly string[]>()
+const bodies = new WeakMap<Node, readonly string[]>()
+
+function scopeOf(node: Node, hoists: boolean): string[] {
 	switch (node.type) {
 		case 'ArrowFunctionExpression':
 		case 'FunctionExpression':
@@ -21,10 +43,10 @@ export function scopeNames(node: Node, hoists: boolean): string[] {
 				...(node.type !== 'ArrowFunctionExpression' && node.id
 					? [node.id.name]
 					: []),
-				...(node.body ? hoisted(node.body, hoists) : []),
 			]
-		case 'BlockStatement':
 		case 'StaticBlock':
+			return hoisted(node, hoists)
+		case 'BlockStatement':
 		case 'TSModuleBlock':
 			return node.body.flatMap(declared)
 		case 'SwitchStatement':
@@ -60,7 +82,7 @@ function declared(statement: Node): string[] {
 
 /** What a function body declares, with `var` from any block inside it. */
 function hoisted(body: Node, vars: boolean): string[] {
-	if (body.type !== 'BlockStatement') return []
+	if (body.type !== 'BlockStatement' && body.type !== 'StaticBlock') return []
 	const out = body.body.flatMap(declared)
 	const visit = (node: Node): void => {
 		if (node.type === 'VariableDeclaration' && node.kind === 'var')

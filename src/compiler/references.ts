@@ -1,71 +1,39 @@
 import type { Node } from 'oxc-parser'
 
-import { eachChild, type Module, patternNames } from './module.ts'
+import { eachChild, type Module } from './module.ts'
 import { mayHoist, scopeNames } from './scope.ts'
 
-/** Names in scope → one id per declaration; the module's own names are their own id. */
-type Scope = ReadonlyMap<string, string>
-
-export type References = {
-	/** Every place a declaration's value is read or its name written, by the declaration's id. */
-	of: (id: string) => readonly Node[]
-	/** The id of the declaration an identifier names or, in a pattern, declares. */
-	id: (identifier: Node) => string | undefined
-	parent: (node: Node) => Node | undefined
-}
-
-const known = new WeakMap<Module, References>()
-
-/** Where the module names what: types, property names and labels are not references. */
-export function references(module: Module): References {
-	let found = known.get(module)
-	if (!found) known.set(module, (found = collect(module)))
-	return found
-}
-
-function collect(module: Module): References {
+/**
+ * The top-level names whose value the code between two offsets reads: not a local of that name, a
+ * type, a property or a label.
+ */
+export function valuesRead(
+	module: Module,
+	ranges: readonly { start: number; end: number }[],
+): ReadonlySet<string> {
 	const hoists = mayHoist(module.code)
-	const reads = new Map<string, Node[]>()
-	const ids = new Map<Node, string>()
-	const parents = new Map<Node, Node>()
-	let count = 0
-
-	const visit = (node: Node, outer: Scope): void => {
+	const read = new Set<string>()
+	const visit = (node: Node, hidden: ReadonlySet<string>): void => {
+		if (!ranges.some(({ end, start }) => start < node.end && node.start < end))
+			return
 		if (node.type === 'Identifier') {
-			const id = outer.get(node.name) ?? node.name
-			ids.set(node, id)
-			const own = reads.get(id)
-			if (own) own.push(node)
-			else reads.set(id, [node])
+			if (!hidden.has(node.name)) read.add(node.name)
 			return
 		}
-		let scope = outer
-		const own = node.type === 'Program' ? [] : scopeNames(node, hoists)
-		if (own.length > 0) {
-			const inner = new Map(outer)
-			for (const name of own) inner.set(name, `${name} ${++count}`)
-			// A declared function's name belongs to its surroundings, unless a parameter takes it.
-			if (
-				node.type === 'FunctionDeclaration' &&
-				node.id &&
-				!node.params.some((p) =>
-					[...patternNames(p)].includes(node.id?.name ?? ''),
-				)
-			)
-				inner.set(node.id.name, outer.get(node.id.name) ?? node.id.name)
-			scope = inner
-		}
+		let last: readonly string[] = []
+		let inner = hidden
 		eachValue(node, (child) => {
-			parents.set(child, node)
-			visit(child, scope)
+			const names =
+				node.type === 'Program' ? last : scopeNames(node, child, hoists)
+			if (names !== last) {
+				last = names
+				inner = names.length > 0 ? new Set([...hidden, ...names]) : hidden
+			}
+			visit(child, inner)
 		})
 	}
-	visit(module.program, new Map())
-	return {
-		of: (id) => reads.get(id) ?? [],
-		id: (node) => ids.get(node),
-		parent: (node) => parents.get(node),
-	}
+	visit(module.program, new Set())
+	return read
 }
 
 /** The children that are code: without types, and without names that only label something. */

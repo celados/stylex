@@ -109,14 +109,17 @@ only styles used it.
 Constants are followed through imports, `export *`, small functions, `map`, `join`, `slice` and
 `Array.from({ length }, fn)`. What cannot be followed is refused.
 
-An object or array is read only when its module provably leaves it as declared. The compiler
-follows it through other names, containers, arguments and results; where it is written to, or goes
-where it cannot be followed (another module's function, a method it does not know), the build stops
-and names the place. `stylex.defineConsts()` is the way to say that nothing changes it: it returns a
-frozen copy, so whatever tries throws.
+An object or array a style reads is **frozen where it is declared**, all the way down, so the
+running program always has what its styles were compiled from. Whatever writes into it throws there
+and then, by whichever name it got hold of it; one written in a statement of the module's own
+(`sizes.big = 3`) already stops the build. What no style reads is left alone.
 
-Two things are not seen: another module writing into a constant it imports, and code that changes
-what `create`, `defineVars` or `createTheme` returned through another name.
+Only the module that declares an object can freeze it in time. So another module's object is read
+only from a definition: export it from `stylex.defineConsts()`, which returns a frozen copy. Strings
+and numbers can be imported from anywhere.
+
+One change is not seen: code that writes into what `create`, `defineVars` or `createTheme`
+returned.
 
 ## Dynamic styles
 

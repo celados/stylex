@@ -4,7 +4,6 @@ import type { Rule } from './rule.ts'
 
 import { isRelation, when } from './condition.ts'
 import { locate, MissingStyle, StylexError } from './error.ts'
-import { changed } from './escape.ts'
 import {
 	createTheme,
 	defineVars,
@@ -34,6 +33,7 @@ import {
 	type Style,
 } from './style.ts'
 import { Chain, firstThatWorks } from './value.ts'
+import { isAssigned, writtenAt } from './writes.ts'
 
 /** Thrown when evaluation needs an import nobody has resolved yet; the caller resolves and retries. */
 export class Unresolved extends Error {
@@ -54,6 +54,9 @@ export type Program = VarOptions & {
 	values: Map<string, Evaluated>
 }
 
+/** A top-level constant that holds an object or an array. */
+export type Constant = { module: Module; name: string }
+
 /** A value with everything the sheet needs for it to mean something. */
 export type Evaluated = {
 	value: unknown
@@ -61,6 +64,13 @@ export type Evaluated = {
 	files: Set<string>
 	/** The registered variables it reads. */
 	types: Map<string, Type>
+	/**
+	 * The objects and arrays it reads from. Code could change one, so the module that declares it
+	 * freezes it: what a style was compiled from is then what the program has.
+	 */
+	frozen: Map<string, Constant>
+	/** A definition is compiled in its own module, which freezes what it reads there. */
+	isDefinition: boolean
 }
 
 /** `stylex.defineMarker()`: a class other elements' conditions look for. */
@@ -97,26 +107,14 @@ class Fn {
 	readonly params: readonly Node[]
 	readonly body: Node
 	readonly scope: Scope
-	readonly isArrow: boolean
-	constructor(
-		params: readonly Node[],
-		body: Node,
-		scope: Scope,
-		isArrow = false,
-	) {
-		this.isArrow = isArrow
+	constructor(params: readonly Node[], body: Node, scope: Scope) {
 		this.params = params
 		this.body = body
 		this.scope = scope
 	}
 }
 
-type Origin = {
-	module: Module
-	name: string
-	/** The names other modules pass it on under, which may write into it. */
-	through: { module: Module; name: string }[]
-}
+type Origin = { module: Module; name: string }
 type Scope = {
 	module: Module
 	locals: ReadonlyMap<string, unknown> | undefined
@@ -140,6 +138,8 @@ export class Evaluator {
 		rules: new Map(),
 		files: new Set(),
 		types: new Map(),
+		frozen: new Map(),
+		isDefinition: false,
 	}
 	#running = new Set<string>()
 
@@ -157,6 +157,23 @@ export class Evaluator {
 		this.#running.add(id)
 		try {
 			const found = this.collect(module, () => this.#bind(module, name))
+			const binding = module.bindings.get(name)
+			if (binding?.kind === 'value') {
+				const init = unwrap(binding.init)
+				if (init.type === 'CallExpression' && apiName(module, init.callee)) {
+					refuseForeign(module, found)
+					found.isDefinition = true
+				} else if (isMutable(found.value)) {
+					const at = writtenAt(module, name)
+					if (at)
+						locate(module.file, at, () =>
+							refuse(
+								`This changes \`${name}\`, and a style reads what it is declared as.`,
+							),
+						)
+					found.frozen.set(id, { module, name })
+				}
+			}
 			this.program.values.set(id, found)
 			return found
 		} finally {
@@ -172,6 +189,8 @@ export class Evaluator {
 			rules: new Map(),
 			files: new Set([module.file]),
 			types: new Map(),
+			frozen: new Map(),
+			isDefinition: false,
 		}
 		this.#needs = own
 		try {
@@ -186,6 +205,9 @@ export class Evaluator {
 		for (const [key, rule] of found.rules) this.#needs.rules.set(key, rule)
 		for (const file of found.files) this.#needs.files.add(file)
 		for (const [name, type] of found.types) this.#needs.types.set(name, type)
+		if (!found.isDefinition)
+			for (const [id, constant] of found.frozen)
+				this.#needs.frozen.set(id, constant)
 		return found.value
 	}
 
@@ -203,26 +225,20 @@ export class Evaluator {
 			)
 		switch (binding.kind) {
 			case 'import':
-				return unchanged(
-					module,
-					name,
-					this.#import(module, binding.from, binding.name),
-				)
+				return this.#import(module, binding.from, binding.name)
 			case 'function':
-				return unchanged(
-					module,
-					name,
-					new Fn(binding.params, binding.body, { module, locals: undefined }),
-				)
+				return isAssigned(module, name)
+					? refuse(`\`${name}\` is changed, so what it does is not known.`)
+					: new Fn(binding.params, binding.body, { module, locals: undefined })
 			case 'opaque':
 				return refuse(
 					`\`${name}\` ${binding.why}, so its value is not known when compiling.`,
 				)
 			case 'value':
-				return unchanged(
-					module,
+				return this.expression(
+					binding.init,
+					{ module, locals: undefined },
 					name,
-					this.expression(binding.init, { module, locals: undefined }, name),
 				)
 			default: {
 				const never: never = binding
@@ -243,12 +259,9 @@ export class Evaluator {
 		const found = this.#origin(module, name, files, new Set())
 		if (!found) return refuse(`${module.file} has no export \`${name}\`.`)
 		for (const file of files) this.#needs.files.add(file)
-		const value =
-			found.name === '*'
-				? new Namespace(found.module)
-				: this.#use(this.binding(found.module, found.name))
-		for (const by of found.through) unchanged(by.module, by.name, value)
-		return value
+		return found.name === '*'
+			? new Namespace(found.module)
+			: this.#use(this.binding(found.module, found.name))
 	}
 
 	/** The declaration an export leads to, through every module that passes it on. */
@@ -265,19 +278,12 @@ export class Evaluator {
 		const own = module.exports.get(name)
 		const passed = own?.kind === 'local' ? module.bindings.get(own.name) : own
 		if (own?.kind === 'local' && !(passed && 'from' in passed))
-			return { module, name: own.name, through: [] }
+			return { module, name: own.name }
 		if (passed && 'from' in passed) {
 			const target = this.program.load(passed.from, module.file)
-			const origin: Origin | undefined =
-				passed.name === '*'
-					? { module: target, name: '*', through: [] }
-					: this.#origin(target, passed.name, files, seen)
-			return origin && own?.kind === 'local'
-				? {
-						...origin,
-						through: [...origin.through, { module, name: own.name }],
-					}
-				: origin
+			return passed.name === '*'
+				? { module: target, name: '*' }
+				: this.#origin(target, passed.name, files, seen)
 		}
 		if (name === 'default') return undefined
 		let found: Origin | undefined
@@ -369,12 +375,7 @@ export class Evaluator {
 					return refuse(
 						'Only a plain function without a name of its own can run when compiling.',
 					)
-				return new Fn(
-					node.params,
-					node.body,
-					scope,
-					node.type === 'ArrowFunctionExpression',
-				)
+				return new Fn(node.params, node.body, scope)
 			case 'CallExpression':
 				return this.#call(node, scope, name)
 			default:
@@ -828,14 +829,17 @@ function apiOf(callee: Node, scope: Scope): string | undefined {
 		: apiName(scope.module, callee)
 }
 
-function unchanged(module: Module, name: string, value: unknown): unknown {
-	const at = changed(module, name, value, isDeclared(value))
-	if (!at) return value
-	const line = module.code.slice(0, at.start).split('\n').length
-	return refuse(
-		`\`${name}\` may be changed at ${module.file}:${line}, and a style reads what it is declared as. If nothing changes it, declare it with \`stylex.defineConsts()\`.`,
-	)
+/** Another module's object may be changed before this one freezes it, or by a module without StyleX. */
+export function refuseForeign(module: Module, { frozen }: Evaluated): void {
+	for (const { module: from, name } of frozen.values())
+		if (from !== module)
+			refuse(
+				`\`${name}\` of ${from.file} is an object, which code can change. Export it from \`stylex.defineConsts()\`.`,
+			)
 }
+
+const isMutable = (value: unknown): boolean =>
+	(Array.isArray(value) || isPlain(value)) && !isDeclared(value)
 
 const constants = new WeakSet<object>()
 

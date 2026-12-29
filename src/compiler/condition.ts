@@ -143,7 +143,12 @@ const BRACKETS: Record<string, string> = { '(': ')', '[': ']' }
 /** Where the bracket, string or single character at `from` ends. */
 function skip(text: string, from: number): number {
 	const c = text[from] ?? ''
-	if (c === '\\') return from + 2
+	// A code point takes the space after it along: `\\32 xl` is `2xl`.
+	if (c === '\\')
+		return (
+			from +
+			(/^\\(?:[\da-f]{1,6}\s?|[\s\S])/i.exec(text.slice(from))?.[0].length ?? 1)
+		)
 	const close = c === '"' || c === "'" ? c : BRACKETS[c]
 	if (!close) return from + 1
 	let at = from + 1
@@ -154,13 +159,16 @@ function skip(text: string, from: number): number {
 	return at + 1
 }
 
+const TYPE = /^(?:(?:\*|[a-z][\w-]*)?\|)?(?:\*|[a-z][\w-]*)/i
+const NAMED = /^[.#](?:[\w-]|[^\0-\x7f]|\\(?:[\da-f]{1,6}\s?|.))+/i
+
 /** The simple selectors of a compound one: `:hover:not(.a)` → `:hover`, `:not`. */
 function split(selector: string, inside = false): Part[] {
 	const parts: Part[] = []
-	let i = inside ? (/^(?:\*|[a-z][\w-]*)/i.exec(selector)?.[0].length ?? 0) : 0
+	let i = inside ? (TYPE.exec(selector)?.[0].length ?? 0) : 0
 	while (i < selector.length) {
 		const rest = selector.slice(i)
-		const named = inside && /^[.#](?:[\w-]|[^\0-\x7f]|\\.)+/.exec(rest)?.[0]
+		const named = inside && NAMED.exec(rest)?.[0]
 		if (named) {
 			parts.push({ name: named, element: false, argument: '' })
 			i += named.length
@@ -172,7 +180,11 @@ function split(selector: string, inside = false): Part[] {
 		let end = i + name.length
 		const open = name === '[' ? end : end + 1
 		if (name === '[') end = skip(selector, i)
-		else if (selector[end] === '(') end = skip(selector, end)
+		else if (selector[end] === '(') {
+			end = skip(selector, end)
+			if (selector.slice(open, end - 1).trim() === '')
+				throw new StylexError(`\`${name}()\` has nothing in its parentheses.`)
+		}
 		parts.push(
 			part(name.toLowerCase(), selector.slice(open, Math.max(open, end - 1))),
 		)
@@ -182,10 +194,11 @@ function split(selector: string, inside = false): Part[] {
 }
 
 /** States whose argument is a list of selectors. */
-const TAKES_SELECTORS = /^:(?:is|where|not|has|host|host-context|current)$/
+const TAKES_SELECTORS =
+	/^:(?:is|where|not|has|host|host-context|current|:slotted|:cue)$/
 
 const NEEDS_ARGUMENT =
-	/^:(?:is|where|not|has|dir|lang|state|host-context|active-view-transition-type|nth-.*)$/
+	/^:(?:is|where|not|has|dir|lang|state|host-context|active-view-transition-type|nth-.*|:part|:slotted|:highlight|:picker)$/
 
 function part(name: string, argument: string): Part {
 	const element = name.startsWith('::')
@@ -193,9 +206,12 @@ function part(name: string, argument: string): Part {
 		throw new StylexError(
 			`\`${name}\` is not a pseudo-${element ? 'element' : 'class'} this compiler knows; a browser drops what it cannot read without a word.`,
 		)
-	const isPlainState =
-		!element && name !== '[' && !/^:(?:-|host$|current$)/.test(name)
-	if (isPlainState && NEEDS_ARGUMENT.test(name) === (argument.trim() === ''))
+	const isKnown =
+		name !== '[' && !/^:(?:-|:|host$|current$|heading$)/.test(name)
+	const isBare = argument.trim() === ''
+	if (
+		isBare ? NEEDS_ARGUMENT.test(name) : isKnown && !NEEDS_ARGUMENT.test(name)
+	)
 		throw new StylexError(
 			argument
 				? `\`${name}\` takes no argument.`
