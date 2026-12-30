@@ -313,7 +313,9 @@ export function stylex(options: StylexOptions = {}): Plugin[] {
 			if (type === 'delete')
 				for (const id of entries.keys())
 					if (strip(id) === file) entries.delete(id)
-			const read = type === 'delete' ? '' : await update.read()
+			// Only a module compiled here is read: another plugin may report a virtual one, not on disk.
+			const isOurs = [...entries.keys()].some((id) => strip(id) === file)
+			const read = isOurs && type !== 'delete' ? await update.read() : ''
 			const affected = new Set(modules)
 			// The sheet has to be right before the browser asks for it, so what the edit changes is
 			// compiled now: the file, and each module that has a constant or variable of it compiled in.

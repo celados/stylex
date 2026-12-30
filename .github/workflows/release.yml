@@ -40,12 +40,12 @@ jobs:
           bun-version: ${{ steps.bun.outputs.version }}
       - uses: celados/.github/actions/setup-celados-npm@setup-celados-npm-v1
       - run: bun install --frozen-lockfile
-      # One browser per Playwright version for the whole pool, in the runners' shared tool cache.
-      - name: Chromium
+      # One of each per Playwright version for the whole pool, in the runners' shared tool cache.
+      - name: Browsers
         run: |
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TOOL_CACHE/ms-playwright" PLAYWRIGHT_SKIP_BROWSER_GC=1 \
-            bunx playwright install --no-shell chromium
+            bunx playwright install --no-shell chromium firefox webkit
       - run: bun run check
       - run: bun run build
       - name: Publish

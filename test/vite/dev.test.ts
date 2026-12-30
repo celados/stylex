@@ -339,6 +339,34 @@ test('after every edit the page shows what a fresh start would', async () => {
 	}
 }, 100_000)
 
+// Storybook reports its list of stories this way when one is added.
+test('a change to a module that is not on disk is not an error', async () => {
+	await using app = await project(APP)
+	const server = await createServer({
+		...app.config(),
+		server: { port: 0, host: '127.0.0.1' },
+	})
+	const page = await browser.newPage()
+	try {
+		await server.listen()
+		await page.goto(server.resolvedUrls?.local[0] ?? '')
+		await page.locator('#card').waitFor({ state: 'attached' })
+		const sent: unknown[] = []
+		const { hot } = server.environments.client
+		const send = hot.send.bind(hot)
+		hot.send = (...args: unknown[]) => {
+			sent.push(args[0])
+			Reflect.apply(send, hot, args)
+		}
+		server.watcher.emit('change', '\0virtual:stories.js')
+		await Bun.sleep(300)
+		expect(sent).not.toContainEqual(expect.objectContaining({ type: 'error' }))
+	} finally {
+		await page.close()
+		await server.close()
+	}
+})
+
 test('an element with two results that set one property is reported', async () => {
 	await using app = await project({
 		'main.ts': `import '@stylexjs/stylex/sheet.css'

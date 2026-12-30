@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { type Browser, chromium } from 'playwright'
+import { transform as esbuild } from 'esbuild'
+import { transform as lightningcss } from 'lightningcss'
+import { type Browser, chromium, firefox, webkit } from 'playwright'
 
 import { compare, type Result } from './compare.ts'
 import { type Case, generate, random, VARS } from './generate.ts'
@@ -136,6 +138,65 @@ describe('compiled styles compute to what the law says', () => {
 			60_000,
 		)
 	}
+})
+
+// What a page loads went through a minifier, and is not only read by Chrome.
+describe('and still does as it ships', () => {
+	const minifiers: Record<string, (css: string) => Promise<string>> = {
+		"Vite's minifier": (css) =>
+			Promise.resolve(
+				lightningcss({
+					filename: 'sheet.css',
+					code: Buffer.from(css),
+					minify: true,
+					exclude: 1 << 20,
+				}).code.toString(),
+			),
+		esbuild: async (css) =>
+			(await esbuild(css, { loader: 'css', minify: true })).code,
+	}
+	const check = async (
+		own: Browser,
+		css: (from: string) => Promise<string>,
+	) => {
+		const cases = generate(5, CASES)
+		const program = await build(cases, VARS)
+		return compare({
+			browser: own,
+			program: { ...program, css: await css(program.css) },
+			cases,
+			vars: VARS,
+			states: states(5, 7),
+			path: 'merged',
+		})
+	}
+	const same = { differences: [], leaks: [], comparisons: CASES * 3 * 8 }
+
+	for (const [name, minify] of Object.entries(minifiers))
+		test.concurrent(
+			name,
+			async () => expect(await check(browser, minify)).toEqual(same),
+			60_000,
+		)
+
+	for (const engine of [webkit, firefox])
+		test.concurrent(`in ${engine.name()}`, async () => {
+			const own = await engine.launch()
+			try {
+				const plain = (css: string) => Promise.resolve(css)
+				expect(await check(own, plain)).toEqual(same)
+				for (const minify of Object.values(minifiers))
+					expect(await check(own, minify)).toEqual(same)
+				const wrong = await check(own, (css) =>
+					Promise.resolve(
+						css.replace('stylex.p1, stylex.p2,', 'stylex.p2, stylex.p1,'),
+					),
+				)
+				expect(wrong.differences.length).toBeGreaterThan(0)
+			} finally {
+				await own.close()
+			}
+		}, 120_000)
 })
 
 // A checker that never fails proves nothing: each of these is a wrong compiler it has to catch.
