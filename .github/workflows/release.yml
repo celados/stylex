@@ -45,7 +45,7 @@ jobs:
         run: |
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TOOL_CACHE/ms-playwright" PLAYWRIGHT_SKIP_BROWSER_GC=1 \
-            bunx playwright install --no-shell chromium firefox webkit
+            bunx playwright install --no-shell chromium firefox
       - run: bun run check
       - run: bun run build
       - name: Publish

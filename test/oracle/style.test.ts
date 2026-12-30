@@ -180,23 +180,28 @@ describe('and still does as it ships', () => {
 		)
 
 	for (const engine of [webkit, firefox])
-		test.concurrent(`in ${engine.name()}`, async () => {
-			const own = await engine.launch()
-			try {
-				const plain = (css: string) => Promise.resolve(css)
-				expect(await check(own, plain)).toEqual(same)
-				for (const minify of Object.values(minifiers))
-					expect(await check(own, minify)).toEqual(same)
-				const wrong = await check(own, (css) =>
-					Promise.resolve(
-						css.replace('stylex.p1, stylex.p2,', 'stylex.p2, stylex.p1,'),
-					),
-				)
-				expect(wrong.differences.length).toBeGreaterThan(0)
-			} finally {
-				await own.close()
-			}
-		}, 120_000)
+		// WebKit needs system libraries CI's Linux runners do not have.
+		test.skipIf(engine === webkit && process.platform === 'linux').concurrent(
+			`in ${engine.name()}`,
+			async () => {
+				const own = await engine.launch()
+				try {
+					const plain = (css: string) => Promise.resolve(css)
+					expect(await check(own, plain)).toEqual(same)
+					for (const minify of Object.values(minifiers))
+						expect(await check(own, minify)).toEqual(same)
+					const wrong = await check(own, (css) =>
+						Promise.resolve(
+							css.replace('stylex.p1, stylex.p2,', 'stylex.p2, stylex.p1,'),
+						),
+					)
+					expect(wrong.differences.length).toBeGreaterThan(0)
+				} finally {
+					await own.close()
+				}
+			},
+			120_000,
+		)
 })
 
 // A checker that never fails proves nothing: each of these is a wrong compiler it has to catch.
