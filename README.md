@@ -60,5 +60,4 @@ This covers Chromium. Other engines have not been compared.
 ## Work on it
 
 `bun run check` runs everything; `STYLEX_SEEDS=1,2,3 bun test --max-concurrency 3 test/oracle`
-tries other programs. `legacy/` is the repack of upstream StyleX that some apps still use
-([PATCHES](legacy/PATCHES.md)); it goes when the last of them has moved.
+tries other programs.
