@@ -197,7 +197,13 @@ export function __stylexDynamic(
 				`stylex: \`${key}: ${text}\` cannot be a run-time value; write it in a static style and choose between the two.`,
 			)
 		variables[variable] =
-			unit === '-' ? text.replace(/(?<![\w-])[a-z]\w*/g, kebab) : text
+			unit === '-'
+				? // A lookbehind would keep Safari before 16.4 from reading the module at all.
+					text.replace(
+						/(^|[^\w-])([a-z]\w*)/g,
+						(_, before: string, word: string) => before + kebab(word),
+					)
+				: text
 	}
 	return [styles, variables]
 }
