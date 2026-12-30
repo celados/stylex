@@ -11,7 +11,13 @@ one package holds the runtime, the Vite plugin and the stylesheet.
 
 ## Use
 
-The package is imported as `@stylexjs/stylex`, so libraries written for StyleX share it:
+The package is imported as `@stylexjs/stylex`, so libraries written for StyleX share it. It
+is on Celados' own registry, which needs no account:
+
+```ini
+# .npmrc
+@celados:registry=https://npm.celados.com
+```
 
 ```jsonc
 // package.json
@@ -61,3 +67,10 @@ This covers Chromium. Other engines have not been compared.
 
 `bun run check` runs everything; `STYLEX_SEEDS=1,2,3 bun test --max-concurrency 3 test/oracle`
 tries other programs.
+
+Issues are welcome; pull requests are open to collaborators only.
+
+## License
+
+[MIT](LICENSE). Not affiliated with Meta. The parts taken from StyleX are listed in
+[THIRD-PARTY.md](THIRD-PARTY.md).

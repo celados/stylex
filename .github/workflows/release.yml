@@ -23,8 +23,7 @@ jobs:
         with:
           node-version: 'lts/*'
           package-manager-cache: false
-      # celados-linux shares one tool cache across the pool (celados/berth); a hit skips the
-      # download through the proxy. Same scheme as celados/glaze's setup action.
+      # The runners share one tool cache; a hit skips the download.
       - name: Bun from the runner's tool cache
         id: bun
         run: |
