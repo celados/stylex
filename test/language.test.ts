@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import { Compiler, renderSheet } from '../src/compiler.ts'
+import { __stylexDynamic } from '../src/stylex.ts'
 import { compile, run } from './oracle/program.ts'
 
 const S = `import * as stylex from '@stylexjs/stylex'\n`
@@ -787,4 +788,24 @@ test('the space that ends an escape is not the one between two selectors', async
 	const text = rules.map((rule) => rule.css).join('\n')
 	expect(text).toContain(':is(.\\32  div:hover)')
 	expect(text).toContain(':is(.\\32 x)')
+})
+
+// Safari before 16.4 rejects a module that has a lookbehind anywhere, run or not.
+test('what runs in the page has no lookbehind', async () => {
+	for (const file of ['stylex.ts', 'merge.ts']) {
+		const code = await Bun.file(`${import.meta.dir}/../src/${file}`).text()
+		expect(code).not.toMatch(/\(\?<[=!]/)
+	}
+})
+
+test('a run-time transition property is written in kebab-case, a variable as it is', () => {
+	const text = (value: string) =>
+		__stylexDynamic({}, [['k', 'x', '--v', 0, '-']], [value])[1]['--v']
+	expect(text('backgroundColor')).toBe('background-color')
+	expect(text('opacity,backgroundColor, borderTopWidth')).toBe(
+		'opacity,background-color, border-top-width',
+	)
+	expect(text('--myVar, WebkitTransform, var(--aB)')).toBe(
+		'--myVar, WebkitTransform, var(--aB)',
+	)
 })
