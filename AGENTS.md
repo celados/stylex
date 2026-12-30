@@ -16,4 +16,3 @@ A compiler for the StyleX language, for Vite. [README](README.md) has the setup,
 - `src/compiler/property-table.ts` is generated: `bun scripts/generate-properties.ts`.
 - Before pushing: `bun run check`. A change to what is published needs a new `version`; a push to
   `main` publishes it, prereleases under `next`.
-- `legacy/` is the upstream repack that apps not yet moved still use. It is not built any more.

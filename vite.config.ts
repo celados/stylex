@@ -20,7 +20,6 @@ export default defineConfig(
 			},
 		},
 		ignore(
-			'legacy/**',
 			'src/types/css.ts',
 			'src/types/stylex.ts',
 			'src/types/vars.ts',
