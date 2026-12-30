@@ -1,6 +1,6 @@
 {
 	"name": "@celados/stylex",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "StyleX for Vite: a compiler that evaluates styles at build time into one ordered stylesheet, and the runtime that merges them.",
 	"license": "MIT",
 	"repository": {
@@ -50,7 +50,9 @@
 		"@celados/harness": "^0.4.0",
 		"@types/bun": "^1.5.0",
 		"@types/node": "^26.6.12",
+		"esbuild": "^0.28.2",
 		"fallow": "^4.1.0",
+		"lightningcss": "^1.33.0",
 		"playwright": "^1.66.1",
 		"tsrs": "^7.1.0",
 		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",

@@ -54,14 +54,15 @@ Packages that depend on `@stylexjs/stylex` are compiled with the app, without co
   reference page that has no StyleX, only plain declarations worked out by an independent
   interpreter of [the language](docs/language.md) (`test/oracle/model.ts`). Every element is
   compared in many states. The suite also feeds itself broken compilers and has to catch each one.
+- **What ships, in three engines.** The same comparison in Chromium, WebKit and Firefox, on the
+  sheet as Vite's minifier and esbuild write it. Hover and focus are only forced in Chromium;
+  elsewhere the states are attributes. WebKit runs on macOS only, so not in CI.
 - **The table of properties** against what Chromium does with each overlapping pair.
 - **The build checks its own output**: every class and variable the JavaScript names is in the
   sheet its page loads, and a server renders nothing the client's sheet lacks.
 - **The dev server** after a series of edits shows what a fresh start would.
 - **The page of the dev server** reports elements with two `props()` results that set one property,
   the one mistake no compiler sees.
-
-This covers Chromium. Other engines have not been compared.
 
 ## Work on it
 

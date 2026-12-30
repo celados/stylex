@@ -97,6 +97,10 @@ function snapshot(count: number): {
 
 type Driver = { session: CDPSession; ids: number[] }
 
+/** Only Chrome can be told what is hovered or focused; elsewhere a state is its attributes. */
+const canForce = (browser: Browser): boolean =>
+	browser.browserType().name() === 'chromium'
+
 async function drive(page: Page): Promise<Driver> {
 	const session = await page.context().newCDPSession(page)
 	await session.send('DOM.enable')
@@ -125,6 +129,17 @@ async function force({ ids, session }: Driver, state: State): Promise<void> {
 	)
 }
 
+const attributesOf = (on: ReadonlySet<string>): ReadonlySet<string> =>
+	new Set([...on].filter((name) => name.length === 1))
+const withoutForced = (state: State): State => ({
+	...state,
+	self: attributesOf(state.self),
+	parent: attributesOf(state.parent),
+	before: attributesOf(state.before),
+	after: attributesOf(state.after),
+	child: attributesOf(state.child),
+})
+
 function attributes(state: Record<string, string[]>): void {
 	for (const [place, on] of Object.entries(state))
 		for (const element of document.querySelectorAll(`[id^=${place}]`))
@@ -134,7 +149,7 @@ function attributes(state: Record<string, string[]>): void {
 
 /**
  * Renders the compiled program in one document and the model's declarations in another, and
- * compares what Chrome computes in every state.
+ * compares what the browser computes in every state.
  */
 export async function compare(options: {
 	browser: Browser
@@ -145,7 +160,10 @@ export async function compare(options: {
 	/** Which compiled calls to render: folded at build time, or merged at run time. */
 	path: 'folded' | 'merged'
 }): Promise<Result> {
-	const { browser, cases, path, program, states, vars } = options
+	const { browser, cases, path, program, vars } = options
+	const states = canForce(browser)
+		? options.states
+		: options.states.map(withoutForced)
 	const context = await browser.newContext()
 	const [actual, reference] = await Promise.all([
 		context.newPage(),
@@ -160,7 +178,9 @@ export async function compare(options: {
 				actual.setContent(page(program, cases.length, program[path], themed)),
 				reference.setContent(page(undefined, cases.length, [], themed)),
 			])
-			const drivers = await Promise.all([actual, reference].map(drive))
+			const drivers = canForce(browser)
+				? await Promise.all([actual, reference].map(drive))
+				: []
 			for (const state of states.filter((s) => s.themed === themed)) {
 				const on = Object.fromEntries(
 					PLACES.map((place) => [place, [...state[place]]]),
