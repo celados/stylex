@@ -123,7 +123,6 @@ function read(module: Module, statement: Node): void {
 			)
 				return
 			if (value.type === 'TSInterfaceDeclaration') return
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the declarations are excluded above
 			module.bindings.set('*default*', {
 				kind: 'value',
 				init: value as Expression,

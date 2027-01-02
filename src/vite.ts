@@ -445,7 +445,6 @@ function cssWriter(plugins: readonly Plugin[]): CssWriter | undefined {
 	const hook = plugins.find(
 		(plugin) => plugin.name === 'vite:css-post',
 	)?.transform
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the hook reads only `this.environment`, which renderChunk's context has too
 	return (typeof hook === 'function' ? hook : hook?.handler) as
 		| CssWriter
 		| undefined

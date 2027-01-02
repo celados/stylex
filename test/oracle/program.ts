@@ -141,7 +141,7 @@ export function run(code: string): Record<string, unknown> {
 		)
 		.replace(/import \* as stylex from '@stylexjs\/stylex'/, '')
 		.replace(/^\s*export /gm, '')
-	// oxlint-disable-next-line typescript/no-implied-eval, typescript/no-unsafe-type-assertion -- the test runs the module it just compiled
+	// oxlint-disable-next-line typescript/no-implied-eval -- the test runs the module it just compiled
 	const module = new Function(
 		'stylex',
 		`'use strict';${body}\nreturn { ${names.join(', ')} }`,

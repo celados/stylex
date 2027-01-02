@@ -999,7 +999,6 @@ function asStyle(value: unknown): RawStyle {
 		for (const next of Object.values(inner)) check(next)
 	}
 	check(value)
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- checked above; compileStyle refuses the rest by key
 	return isPlain(value)
 		? (value as RawStyle)
 		: refuse(`A style must be an object, got ${kind(value)}.`)

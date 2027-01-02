@@ -47,14 +47,14 @@
 		"oxc-parser": "^0.165.1"
 	},
 	"devDependencies": {
-		"@celados/harness": "^0.4.0",
+		"@celados/harness": "^0.5.1",
 		"@types/bun": "^1.5.0",
 		"@types/node": "^26.6.12",
 		"esbuild": "^0.28.2",
-		"fallow": "^4.1.0",
+		"fallow": "4.2.0",
 		"lightningcss": "^1.33.0",
 		"playwright": "^1.66.1",
-		"tsrs": "^7.1.0",
+		"tsrs": "7.1.2",
 		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
 		"vite-plus": "^1.12.0"
 	},

@@ -315,7 +315,7 @@ function judge(
 
 function attempt(code: string): Outcome | undefined {
 	try {
-		// oxlint-disable-next-line typescript/no-implied-eval, typescript/no-unsafe-type-assertion -- the generated program is the test's own
+		// oxlint-disable-next-line typescript/no-implied-eval -- the generated program is the test's own
 		const program = new Function('stylex', body(code)) as (
 			stylex: object,
 		) => Outcome
